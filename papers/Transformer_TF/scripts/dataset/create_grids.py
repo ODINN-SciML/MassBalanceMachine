@@ -31,7 +31,6 @@ import massbalancemachine as mbm
 from papers.Transformer_TF.scripts.geodata import grid_inputs_rgi
 from papers.Transformer_TF.scripts.geodata import grid_inputs
 
-
 # ── OGGM grid stats ───────────────────────────────────────────────────────────
 
 
