@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Tuple, List, Optional, Any
+from typing import Dict, Tuple, List, Optional, Any, Union
 import os
 
 
@@ -12,6 +12,26 @@ def _normalize_data_path(dataPath: Optional[str]) -> str:
     if dataPath != "" and not dataPath.endswith("/"):
         dataPath += "/"
     return dataPath
+
+
+# Value of `Config.surface_type` for `TILikeAlbedoModel`, see `surface_type_mode`
+SURFACE_TYPE_ALBEDO = "albedo"
+
+
+def surface_type_mode(cfg) -> Optional[str]:
+    """Surface type of the model of `cfg` (`cfg.surface_type`, set by
+    `cli.common.setSurfaceType`): None without one, "hydro_year" for
+    `TILikeSfcModel` (one-year spin-up from the 1st of October, `_sfc` stake tables,
+    hydrological-year sequences) and SURFACE_TYPE_ALBEDO for `TILikeAlbedoModel`
+    (`cfg.sfc_spinup_years`-year spin-up per measurement, `_sfc<N>` stake tables,
+    runs of `dataloader.surface_type.stake_runs`)."""
+    value = getattr(cfg, "surface_type", False)
+    if value is False or value is None:
+        return None
+    if value is True:
+        return "hydro_year"
+    assert value == SURFACE_TYPE_ALBEDO, f"Unknown surface_type {value!r}."
+    return SURFACE_TYPE_ALBEDO
 
 
 DEFAULT_META = ["RGIId", "POINT_ID", "ID", "N_MONTHS", "MONTHS"]
@@ -220,6 +240,18 @@ class Config:
             scale them (useful for the neural network). These bounds don't clip
             the data and if a variable exceeds the bounds, its normalized
             counterpart will simply be outside of [0, 1].
+        - climate_source (str): Where t2m, tp, tp_sum, ALTITUDE_CLIMATE and
+            ELEVATION_DIFFERENCE come from: "era5land" (as stored in the stake tables
+            and grids) or "gswp3_w5e5" (replaced when they are read, see
+            `data_processing.gswp3_w5e5`).
+        - surface_type (bool or str): Whether the stake tables and the geodetic grids
+            have the spin-up rows of the surface type of the TIlike model and the
+            dataloaders prepare the time order of the rows for it, see
+            `cli.common.setSurfaceType`: True for `TILikeSfcModel` (one-year
+            spin-up, `_sfc` tables), SURFACE_TYPE_ALBEDO for `TILikeAlbedoModel`
+            (multi-year spin-up, `_sfc<N>` tables), see `surface_type_mode`.
+        - sfc_spinup_years (int): With SURFACE_TYPE_ALBEDO, the years of the spin-up
+            from bare ice (`sfc_type.spinup_years` of the model).
     """
 
     numJobs: int = -1
@@ -236,6 +268,9 @@ class Config:
     )
     dataPath: str = field(default_factory=lambda: _normalize_data_path(None))
     prepro_level: int = 2
+    climate_source: str = "era5land"
+    surface_type: Union[bool, str] = False
+    sfc_spinup_years: Optional[int] = None
 
     # runtime populated
     featureColumns: List[str] = field(default_factory=list)

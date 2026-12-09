@@ -20,7 +20,13 @@ import pandas as pd
 
 import config
 from data_processing.climate_data_download import path_climate_data
-from data_processing.utils.hydro_year import months_hydro_year, _rebuild_month_index
+from data_processing.utils.hydro_year import (
+    months_hydro_year,
+    _rebuild_month_index,
+    is_spinup_token,
+    CALENDAR_MONTH_COLUMN,
+    CALENDAR_YEAR_COLUMN,
+)
 
 
 def get_climate_features_(
@@ -223,6 +229,74 @@ def _get_monthly_climate_features(
     if output_fname is not None:
         result.to_csv(output_fname, index=False)
     return result
+
+
+def monthly_climate_of_rows(
+    ds_climate: xr.Dataset,
+    rows: pd.DataFrame,
+    vois_climate: list,
+    chunk_size: int = 200_000,
+) -> pd.DataFrame:
+    """Climate `vois_climate` of monthly rows at their location and calendar month:
+    the spin-up rows of the multi-year spin-up of the surface type
+    (`transform_to_monthly` with `spinup_years`), whose months lie outside the
+    hydrological-year columns of the climate features.
+
+    `rows` has `POINT_LAT`, `POINT_LON` and the calendar columns `CALENDAR_YEAR`,
+    `CALENDAR_MONTH`. Every value is taken at the nearest cell and month of
+    `ds_climate`, as the columns of `climate_features_from_datasets`. A variable
+    `<v>_sum` is the monthly sum of the daily mean `<v>`, `<v>` times the number of
+    days of the calendar month (the hydrological-year columns use the days of the
+    month in `YEAR`, which only differs for February). Returns a DataFrame of the
+    `vois_climate` columns aligned with `rows`.
+    """
+    sums = [v for v in vois_climate if v.endswith("_sum")]
+    base = list(
+        dict.fromkeys(
+            [v for v in vois_climate if v not in sums] + [v[:-4] for v in sums]
+        )
+    )
+    dates = pd.to_datetime(
+        {
+            "year": rows[CALENDAR_YEAR_COLUMN].to_numpy(dtype=np.int64),
+            "month": rows[CALENDAR_MONTH_COLUMN].to_numpy(dtype=np.int64),
+            "day": 1,
+        }
+    )
+    query = pd.DataFrame(
+        {
+            "POINT_LAT": rows["POINT_LAT"].to_numpy(dtype=float),
+            "POINT_LON": rows["POINT_LON"].to_numpy(dtype=float),
+            "Date": dates.to_numpy(),
+            "POINT_ID": rows.get(
+                "POINT_ID", pd.Series(np.nan, index=rows.index)
+            ).to_numpy(),
+            "GLACIER": rows.get(
+                "RGIId", pd.Series(np.nan, index=rows.index)
+            ).to_numpy(),
+        }
+    )
+    parts = []
+    for begin in range(0, len(query), chunk_size):
+        part = _process_climate_data(
+            ds_climate,
+            query.iloc[begin : begin + chunk_size].reset_index(drop=True),
+            months_tail_pad=[],
+            months_head_pad=[],
+            monthly=True,
+            vois_climate=base,
+        )
+        parts.append(part[base])
+    climate = (
+        pd.concat(parts, ignore_index=True)
+        if parts
+        else pd.DataFrame(columns=base, dtype=float)
+    )
+    days = dates.dt.days_in_month.to_numpy()
+    for v in sums:
+        climate[v] = climate[v[:-4]].to_numpy() * days
+    climate.index = rows.index
+    return climate[vois_climate]
 
 
 def get_first_last_month(df):
@@ -530,6 +604,7 @@ def _create_date_range(
     year: int,
     start_month: str,
     end_month: str,
+    start_years_back: int = 1,
 ) -> pd.DatetimeIndex:
     """Create a date range for a given hydrological year based on start_month and end_month."""
     if pd.isna(year):
@@ -537,8 +612,9 @@ def _create_date_range(
     year = int(year)
     # Period from 2000-10-01 to 2001-09-30 corresponds to the 2001 hydrological year
 
-    # start month is always in the PREVIOUS year
-    start = f"{year - 1}-{start_month}-01"
+    # start month is in the PREVIOUS year, or with the spin-up tokens of the surface
+    # type (from '_oct', see `utils.hydro_year.spinup_tokens`) the one before
+    start = f"{year - start_years_back}-{start_month}-01"
     # end month can be either the CURRENT year, or the NEXT one depending on the head padding
     if int(end_month) <= 6:
         # If end month is before June this is likely that the measurement associated with hydrological year Y spans after (Y-1)-12-31
@@ -566,16 +642,20 @@ def _create_month_range(months_tail_pad, months_head_pad):
 
     start_month = token_to_num(start_token)
     end_month = token_to_num(end_token)
+    # The spin-up token '_m' is month m of the hydrological year YEAR - 1
+    start_years_back = 1 + int(is_spinup_token(start_token) and int(start_month) >= 10)
 
-    return start_month, end_month
+    return start_month, end_month, start_years_back
 
 
 def _add_date_range(df: pd.DataFrame, months_tail_pad, months_head_pad) -> pd.DataFrame:
-    start_month, end_month = _create_month_range(months_tail_pad, months_head_pad)
+    start_month, end_month, start_years_back = _create_month_range(
+        months_tail_pad, months_head_pad
+    )
 
     return df.assign(
         range_date=df["YEAR"].map(
-            lambda y: _create_date_range(y, start_month, end_month)
+            lambda y: _create_date_range(y, start_month, end_month, start_years_back)
         )
     )
 
@@ -710,6 +790,15 @@ def _process_climate_data(
     result_df.columns = _generate_climate_variable_names(
         ds_climate, months_tail_pad, months_head_pad
     )
+    # The spin-up months of the surface type may precede the climate data (from the
+    # 1st of October two years before YEAR): the nearest month would stand in for
+    # them, they are left missing instead
+    month_list, _ = _rebuild_month_index(months_head_pad, months_tail_pad)
+    outside = date_array < start_climate
+    for j, token in enumerate(month_list):
+        if is_spinup_token(token) and outside[:, j].any():
+            columns = [f"{v}_{token}" for v in ds_climate.keys()]
+            result_df.loc[outside[:, j], columns] = np.nan
     return result_df
 
 
