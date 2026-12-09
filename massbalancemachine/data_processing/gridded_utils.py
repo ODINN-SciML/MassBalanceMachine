@@ -5,12 +5,24 @@ import numpy as np
 import tqdm
 import multiprocessing
 import xarray as xr
+import pyarrow.parquet as pq
 from calendar import month_abbr
 from functools import lru_cache
 import urllib
 
 from data_processing.Dataset import Dataset
-from data_processing.transform_to_monthly import SPINUP_COLUMN as _SPINUP_COLUMN
+from config import SURFACE_TYPE_ALBEDO, surface_type_mode
+from data_processing.transform_to_monthly import (
+    SPINUP_COLUMN as _SPINUP_COLUMN,
+    EARLIEST_SPINUP_START,
+)
+from data_processing.utils.hydro_year import (
+    CALENDAR_COLUMNS,
+    CALENDAR_MONTH_COLUMN,
+    CALENDAR_YEAR_COLUMN,
+    month_order,
+    multi_year_spinup_start,
+)
 from data_processing.Product import Product
 from data_processing.product_utils import (
     rgi_id_to_folders,
@@ -163,15 +175,88 @@ def spinup_years(time_ranges):
     return sorted(years.difference(years_from_time_ranges(time_ranges)))
 
 
-def spinup_years_calendar(years):
+def spinup_years_calendar(years, sfc_spinup_years=None):
     """Spin-up years of a grid made of whole calendar years (Hugonnet21): the year
-    before every run of consecutive years, whose October to December are needed."""
+    before every run of consecutive years, whose October to December are needed.
+
+    With `sfc_spinup_years` (`TILikeAlbedoModel`), the years of the spin-up of every
+    unit of `hugonnet21_units(years)` that `years` do not hold, see
+    `window_spinup_years`."""
+    if sfc_spinup_years is not None:
+        return window_spinup_years(hugonnet21_units(years), sfc_spinup_years)
     return sorted(
         {first - 1 for first, _ in contiguous_year_runs(years)}.difference(years)
     )
 
 
-def geodetic_window_weights(metadata, periods):
+# --- Geodetic grids of TILikeAlbedoModel (SFC_SPINUP_DESIGN.md section 7.2) -------------
+#
+# Every geodetic window is a unit of its own, like a stake measurement: every grid cell
+# of the window has its own run, from the 1st of October at or before the first month of
+# the window, `sfc_spinup_years` years earlier (`multi_year_spinup_start`), to the end of
+# the window. The window of every row is in WINDOW_COLUMN (its position in the list of
+# windows of the glacier), its date in the calendar columns (`CALENDAR_COLUMNS`), its
+# spin-up flag in SPINUP_COLUMN and its grid tree in GRID_TREE_COLUMN. A month shared by
+# two windows (or the spin-up of one and the other window) has one row per window, and
+# `GLWD_M_ID` holds the window, "<glacier>_w<window>_<year>_<month>", so that the windows
+# never mix when aggregated glacier-wide. These grids have the cache suffix
+# `_sfc<sfc_spinup_years>` (`prepared_grid_dir_multi_years`).
+WINDOW_COLUMN = "GEOD_WINDOW"
+
+# The window of Hugonnet et al. (2021), calendar years 2000-2019
+HUGONNET21_WINDOW = (2000, 2020)
+
+
+def hugonnet21_units(years):
+    """Units of a Hugonnet21 grid over the calendar `years` with the runs of
+    `TILikeAlbedoModel`: the window of Hugonnet et al. (2021), `HUGONNET21_WINDOW`,
+    when `years` hold all its years, then every run of consecutive other years (e.g.
+    the `additionalYears` of the dataloader, predicted for maps but in no window), each
+    a unit (calendar-year window) with its own spin-up. Returns a list of (first year,
+    year after the last), the first unit being window 0 of the grid."""
+    years = sorted({int(y) for y in years})
+    units = []
+    window_years = set(range(*HUGONNET21_WINDOW))
+    if window_years <= set(years):
+        units.append(HUGONNET21_WINDOW)
+        years = [y for y in years if y not in window_years]
+    units.extend((first, last + 1) for first, last in contiguous_year_runs(years))
+    return units
+
+
+def window_spinup_start(window, sfc_spinup_years):
+    """Month (counted since year 0) the run of a geodetic window starts on: the 1st of
+    October at or before its first month, `sfc_spinup_years` years earlier."""
+    lo, _ = _window_month_bounds(window)
+    return int(multi_year_spinup_start(lo // 12, lo % 12 + 1, sfc_spinup_years))
+
+
+def window_spinup_too_early(window, sfc_spinup_years):
+    """Whether the spin-up of a geodetic window would start before the first complete
+    spin-up of ERA5-Land (`EARLIEST_SPINUP_START`, 1 October 1950), i.e. with 5 years
+    whether its first month is before October 1955 (SFC_SPINUP_DESIGN.md section 7.3).
+    """
+    return window_spinup_start(window, sfc_spinup_years) < month_order(
+        *EARLIEST_SPINUP_START
+    )
+
+
+def window_spinup_years(windows, sfc_spinup_years):
+    """Calendar years holding the spin-up months of the geodetic `windows` with the
+    runs of `TILikeAlbedoModel` that the windows themselves do not cover. The windows
+    whose spin-up would start too early (`window_spinup_too_early`) are left out: they
+    are dropped."""
+    years = set()
+    for window in windows:
+        if window_spinup_too_early(window, sfc_spinup_years):
+            continue
+        lo, _ = _window_month_bounds(window)
+        start = window_spinup_start(window, sfc_spinup_years)
+        years |= set(range(start // 12, (lo - 1) // 12 + 1))
+    return sorted(years.difference(years_from_time_ranges(windows)))
+
+
+def geodetic_window_weights(metadata, periods, window_ids=None):
     """Matrix turning the glacier-wide monthly predictions into the mean annual mass
     balance of every geodetic window.
 
@@ -180,16 +265,33 @@ def geodetic_window_weights(metadata, periods):
             and GLWD_M_ID_int columns.
         periods (list of tuple): the geodetic windows of the glacier, see
             `_window_month_bounds`.
+        window_ids (list of int): with the grids of `TILikeAlbedoModel` (column
+            WINDOW_COLUMN), the window of the grid every period is, by default
+            0 .. len(periods) - 1.
 
     Returns a float32 array of shape (number of windows, number of GLWD_M_ID_int)
     whose entry (k, m) is 12 / (number of months of window k) if month m lies in
     window k, and 0 otherwise. Column m is the month whose GLWD_M_ID_int is m, which
     is the order the monthly predictions are aggregated in, so the product of this
     matrix with the monthly glacier-wide predictions is the rate of every window.
+
+    With the grids of `TILikeAlbedoModel`, every window has its own months (column
+    WINDOW_COLUMN), so that the matrix is block-diagonal: window k only reads the
+    months of its own rows.
     """
     agg = {"YEAR": "first", "MONTHS": "first"}
     if SPINUP_COLUMN in metadata.columns:
         agg[SPINUP_COLUMN] = "first"
+    per_window = WINDOW_COLUMN in metadata.columns
+    if per_window:
+        agg[WINDOW_COLUMN] = "first"
+        if window_ids is None:
+            window_ids = list(range(len(periods)))
+        assert len(window_ids) == len(
+            periods
+        ), "window_ids and periods differ in length."
+    else:
+        assert window_ids is None, "window_ids needs a grid with a window column."
     months = metadata.groupby("GLWD_M_ID_int").agg(agg)
     assert (months.index.to_numpy() == np.arange(len(months))).all()
     month_index = (
@@ -207,6 +309,8 @@ def geodetic_window_weights(metadata, periods):
     for k, window in enumerate(periods):
         lo, hi = _window_month_bounds(window)
         inside = (month_index >= lo) & (month_index < hi) & ~spinup
+        if per_window:
+            inside &= months[WINDOW_COLUMN].to_numpy() == window_ids[k]
         assert (
             inside.sum() == hi - lo
         ), f"The geodetic grid has {inside.sum()} months inside the window {window}, which spans {hi - lo} months."
@@ -368,7 +472,14 @@ def _create_gridded_features_custom_outlines(
     glacier_id_to_years = {}
     for glacier_id in glacier_ids:
         years = years_from_time_ranges(time_ranges[glacier_id])
-        if getattr(cfg, "surface_type", False):
+        if surface_type_mode(cfg) == SURFACE_TYPE_ALBEDO:
+            # The multi-year spin-up of every window of TILikeAlbedoModel
+            years = sorted(
+                set(years).union(
+                    window_spinup_years(time_ranges[glacier_id], cfg.sfc_spinup_years)
+                )
+            )
+        elif getattr(cfg, "surface_type", False):
             # The months before the windows the surface type spins up on
             years = sorted(set(years).union(spinup_years(time_ranges[glacier_id])))
         glacier_id_to_years[glacier_id] = years
@@ -951,7 +1062,87 @@ def create_gridded_features_from_mask_per_year(args):
     return year
 
 
-def _geodetic_input_windowed(glacier_id, time_range, product_source, spinup=False):
+def _geodetic_input_per_window(glacier_id, units, sfc_spinup_years):
+    """Grid of one glacier with the runs of `TILikeAlbedoModel`, one per window and
+    grid cell (SFC_SPINUP_DESIGN.md section 7.2, see WINDOW_COLUMN).
+
+    Args:
+        units (list of (window, tree)): the windows of the glacier (pairs of dates or of
+            calendar years, see `_window_month_bounds`), in the order that numbers
+            them in WINDOW_COLUMN, each with the grid tree it is read from.
+        sfc_spinup_years (int): years of the spin-up from bare ice.
+
+    Every window gets the rows of its months and of its spin-up, from the 1st of
+    October at or before its first month, `sfc_spinup_years` years earlier
+    (`window_spinup_start`), all read from its own tree. A window whose spin-up would
+    start before 1 October 1950 (`window_spinup_too_early`) or has a month without
+    climate (any variable of GRID_VOIS_CLIMATE in the grid missing) is dropped, with a
+    printed message: its number has no rows.
+    """
+    frames = []
+    maxId = -1
+    for k, (window, tree) in enumerate(units):
+        if window_spinup_too_early(window, sfc_spinup_years):
+            print(
+                f"Surface type: window {k} {window} of {glacier_id} dropped, its "
+                f"{sfc_spinup_years}-year spin-up would start before "
+                f"{EARLIEST_SPINUP_START[0]}-{EARLIEST_SPINUP_START[1]:02d}."
+            )
+            continue
+        lo, hi = _window_month_bounds(window)
+        start = window_spinup_start(window, sfc_spinup_years)
+        parts = []
+        for year in range(start // 12, (hi - 1) // 12 + 1):
+            file_path = os.path.abspath(
+                os.path.join(
+                    get_data_path(),
+                    "grids",
+                    tree,
+                    *glacier_id_to_folders(glacier_id),
+                    f"{year}.parquet",
+                )
+            )
+            df_grid = pd.read_parquet(file_path)
+            month = df_grid.MONTHS.map(MONTH_TO_ID).to_numpy()
+            month_index = year * 12 + month - 1
+            keep = (month_index >= start) & (month_index < hi)
+            df_grid = df_grid[keep].copy()
+            df_grid[PCSR_COLUMN] = pcsr_for_rows(df_grid, os.path.dirname(file_path))
+            # Remap ID so that one ID covers only one year of one window
+            df_grid["ID"] = df_grid["ID"] + maxId + 1
+            maxId = df_grid["ID"].max()
+            df_grid["GLWD_M_ID"] = f"{glacier_id}_w{k}_{year}_" + df_grid.MONTHS
+            df_grid[SPINUP_COLUMN] = month_index[keep] < lo
+            df_grid[GRID_TREE_COLUMN] = tree
+            df_grid[WINDOW_COLUMN] = k
+            df_grid[CALENDAR_YEAR_COLUMN] = year
+            df_grid[CALENDAR_MONTH_COLUMN] = month[keep]
+            parts.append(df_grid)
+        df_window = pd.concat(parts, ignore_index=True)
+        climate = [c for c in GRID_VOIS_CLIMATE if c in df_window.columns]
+        spin = df_window[SPINUP_COLUMN].to_numpy()
+        if df_window.loc[spin, climate].isna().any(axis=None):
+            print(
+                f"Surface type: window {k} {window} of {glacier_id} dropped, its "
+                "spin-up has months without climate data."
+            )
+            continue
+        frames.append(df_window)
+
+    df_X_geod = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if len(df_X_geod) == 0:
+        return df_X_geod
+    df_X_geod["GLWD_ID"] = f"{glacier_id}"
+
+    df_X_geod["aspect"] = 180 * df_X_geod["aspect"] / np.pi
+    df_X_geod["slope"] = 180 * df_X_geod["slope"] / np.pi
+
+    return df_X_geod
+
+
+def _geodetic_input_windowed(
+    glacier_id, time_range, product_source, spinup=False, sfc_spinup_years=None
+):
     """Assemble the per-year gridded products of one glacier over its geodetic
     windows.
 
@@ -973,7 +1164,20 @@ def _geodetic_input_windowed(glacier_id, time_range, product_source, spinup=Fals
     the columns `SFC_SPINUP` (the month is in no window of its tree) and `GRID_TREE`.
     A spin-up month can then be a month of a window of another tree: its rows get a
     glacier-wide id of their own, so that they do not mix with the other outlines.
+
+    With `sfc_spinup_years` instead (`TILikeAlbedoModel`), every window has rows of
+    its own, with its multi-year spin-up, see `_geodetic_input_per_window`.
     """
+    if sfc_spinup_years is not None:
+        assert not spinup, "spinup and sfc_spinup_years exclude each other."
+        return _geodetic_input_per_window(
+            glacier_id,
+            [
+                (window, grid_tree(product_source, pd.Timestamp(window[0]).year))
+                for window in time_range
+            ],
+            sfc_spinup_years,
+        )
     windows_of_tree = {}
     for window in time_range:
         tree = grid_tree(product_source, pd.Timestamp(window[0]).year)
@@ -1053,59 +1257,99 @@ def _geodetic_input_windowed(glacier_id, time_range, product_source, spinup=Fals
     return df_X_geod
 
 
-def geodetic_input_PGO(rgi_id, time_range, spinup=False):
-    return _geodetic_input_windowed(rgi_id, time_range, "PGO", spinup)
+def geodetic_input_PGO(rgi_id, time_range, spinup=False, sfc_spinup_years=None):
+    return _geodetic_input_windowed(rgi_id, time_range, "PGO", spinup, sfc_spinup_years)
 
 
-def geodetic_input_GLAMOS(sgi_id, time_range, spinup=False):
-    return _geodetic_input_windowed(sgi_id, time_range, "GLAMOS", spinup)
+def geodetic_input_GLAMOS(sgi_id, time_range, spinup=False, sfc_spinup_years=None):
+    return _geodetic_input_windowed(
+        sgi_id, time_range, "GLAMOS", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_Rabatel16(glims_id, time_range, spinup=False):
-    return _geodetic_input_windowed(glims_id, time_range, "Rabatel16", spinup)
+def geodetic_input_Rabatel16(glims_id, time_range, spinup=False, sfc_spinup_years=None):
+    return _geodetic_input_windowed(
+        glims_id, time_range, "Rabatel16", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_Fischer11(gi_id, time_range, spinup=False):
-    return _geodetic_input_windowed(gi_id, time_range, "Fischer11", spinup)
+def geodetic_input_Fischer11(gi_id, time_range, spinup=False, sfc_spinup_years=None):
+    return _geodetic_input_windowed(
+        gi_id, time_range, "Fischer11", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_Hagg12(glacier_id, time_range, spinup=False):
-    return _geodetic_input_windowed(glacier_id, time_range, "Hagg12", spinup)
+def geodetic_input_Hagg12(glacier_id, time_range, spinup=False, sfc_spinup_years=None):
+    return _geodetic_input_windowed(
+        glacier_id, time_range, "Hagg12", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_Maurer19(rgi50_id, time_range, spinup=False):
-    return _geodetic_input_windowed(rgi50_id, time_range, "Maurer19", spinup)
+def geodetic_input_Maurer19(rgi50_id, time_range, spinup=False, sfc_spinup_years=None):
+    return _geodetic_input_windowed(
+        rgi50_id, time_range, "Maurer19", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_Maurer19_2000(rgi50_id, time_range, spinup=False):
-    return _geodetic_input_windowed(rgi50_id, time_range, "Maurer19_2000", spinup)
+def geodetic_input_Maurer19_2000(
+    rgi50_id, time_range, spinup=False, sfc_spinup_years=None
+):
+    return _geodetic_input_windowed(
+        rgi50_id, time_range, "Maurer19_2000", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_Maurer19_Hugonnet21(rgi50_id, time_range, spinup=False):
-    return _geodetic_input_windowed(rgi50_id, time_range, "Maurer19_Hugonnet21", spinup)
+def geodetic_input_Maurer19_Hugonnet21(
+    rgi50_id, time_range, spinup=False, sfc_spinup_years=None
+):
+    return _geodetic_input_windowed(
+        rgi50_id, time_range, "Maurer19_Hugonnet21", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_Belart20(glacier_id, time_range, spinup=False):
-    return _geodetic_input_windowed(glacier_id, time_range, "Belart20", spinup)
+def geodetic_input_Belart20(
+    glacier_id, time_range, spinup=False, sfc_spinup_years=None
+):
+    return _geodetic_input_windowed(
+        glacier_id, time_range, "Belart20", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_Andreassen16(glacier_id, time_range, spinup=False):
-    return _geodetic_input_windowed(glacier_id, time_range, "Andreassen16", spinup)
+def geodetic_input_Andreassen16(
+    glacier_id, time_range, spinup=False, sfc_spinup_years=None
+):
+    return _geodetic_input_windowed(
+        glacier_id, time_range, "Andreassen16", spinup, sfc_spinup_years
+    )
 
 
-def geodetic_input_NVE(glacier_id, time_range, spinup=False):
-    return _geodetic_input_windowed(glacier_id, time_range, "NVE", spinup)
+def geodetic_input_NVE(glacier_id, time_range, spinup=False, sfc_spinup_years=None):
+    return _geodetic_input_windowed(
+        glacier_id, time_range, "NVE", spinup, sfc_spinup_years
+    )
 
 
 def geodetic_input_Hugonnet21(
     rgi_id,
     years=range(2000, 2020),
     spinup=False,
+    sfc_spinup_years=None,
 ):
     """Grid of a glacier on its RGI outlines over the calendar `years`. With
     `spinup`, also October to December of the year before every run of consecutive
     years, the spin-up of the surface type (see `spinup_years_calendar`), flagged in
-    the column `SFC_SPINUP`."""
+    the column `SFC_SPINUP`.
+
+    With `sfc_spinup_years` instead (`TILikeAlbedoModel`), the units of
+    `hugonnet21_units(years)` (the window of Hugonnet et al. 2021 first) each have rows
+    of their own with their multi-year spin-up, see `_geodetic_input_per_window`."""
+    if sfc_spinup_years is not None:
+        assert not spinup, "spinup and sfc_spinup_years exclude each other."
+        return _geodetic_input_per_window(
+            rgi_id,
+            [(unit, "Hugonnet21") for unit in hugonnet21_units(years)],
+            sfc_spinup_years,
+        )
     grid_path = os.path.join(get_data_path(), "grids", "Hugonnet21")
     pad_years = set(spinup_years_calendar(years)) if spinup else set()
 
@@ -1701,10 +1945,26 @@ def _period_key(years):
     return key
 
 
-def prepared_grid_dir_multi_years(rgi_id, years, product_source, spinup=False):
+def _spinup_suffix(spinup, sfc_spinup_years):
+    """Suffix of the folder of a multi-year grid: `_sfc` with the one-year spin-up of
+    `TILikeSfcModel` (`spinup`), `_sfc<N>` with the runs of `TILikeAlbedoModel` and
+    their `N`-year spin-up (`sfc_spinup_years`), none without a surface type."""
+    if sfc_spinup_years is not None:
+        assert not spinup, "spinup and sfc_spinup_years exclude each other."
+        assert (
+            isinstance(sfc_spinup_years, (int, np.integer)) and sfc_spinup_years > 0
+        ), f"sfc_spinup_years must be a positive integer, got {sfc_spinup_years}."
+        return f"_sfc{int(sfc_spinup_years)}"
+    return "_sfc" if spinup else ""
+
+
+def prepared_grid_dir_multi_years(
+    rgi_id, years, product_source, spinup=False, sfc_spinup_years=None
+):
     """Folder of the multi-year grid of a glacier; a grid with the spin-up months of
     the surface type (`spinup`) has a folder of its own, and so has every
-    `GRID_MULTI_YEARS_VERSION`."""
+    `GRID_MULTI_YEARS_VERSION` and every `sfc_spinup_years` (the grids of
+    `TILikeAlbedoModel`, see WINDOW_COLUMN)."""
     _check_product_source(product_source)
     return os.path.join(
         get_data_path(),
@@ -1712,13 +1972,17 @@ def prepared_grid_dir_multi_years(rgi_id, years, product_source, spinup=False):
         product_source,
         _period_key(years)
         + f"_v{GRID_MULTI_YEARS_VERSION}"
-        + ("_sfc" if spinup else ""),
+        + _spinup_suffix(spinup, sfc_spinup_years),
         *(glacier_id_to_folders(rgi_id)[:-1]),
     )
 
 
-def prepared_metadata_dir(rgi_id, years, product_source, feature_columns, spinup=False):
-    base_dir = prepared_grid_dir_multi_years(rgi_id, years, product_source, spinup)
+def prepared_metadata_dir(
+    rgi_id, years, product_source, feature_columns, spinup=False, sfc_spinup_years=None
+):
+    base_dir = prepared_grid_dir_multi_years(
+        rgi_id, years, product_source, spinup, sfc_spinup_years
+    )
     feature_hash = get_hash(",".join(sorted(feature_columns)))
     return os.path.join(base_dir, feature_hash)
 
@@ -1813,7 +2077,7 @@ def _prepared_metadata_dict(df_X_geod, feature_columns):
 
 
 def prepare_precomputed_metadata(
-    rgi_id, years, product_source, feature_columns, spinup=False
+    rgi_id, years, product_source, feature_columns, spinup=False, sfc_spinup_years=None
 ):
     _check_product_source(product_source)
     path_prepared = prepared_metadata_dir(
@@ -1822,13 +2086,16 @@ def prepare_precomputed_metadata(
         product_source,
         feature_columns,
         spinup,
+        sfc_spinup_years,
     )
     os.makedirs(path_prepared, exist_ok=True)
 
     manifest_path = os.path.join(path_prepared, f"{rgi_id}_metadata_manifest.json")
     p = Product(manifest_path)
     if not p.is_up_to_date():
-        df_X_geod = load_grid_multi_years(rgi_id, years, product_source, spinup)
+        df_X_geod = load_grid_multi_years(
+            rgi_id, years, product_source, spinup, sfc_spinup_years
+        )
         precomputed_meta = _prepared_metadata_dict(df_X_geod, feature_columns)
 
         for key, df in {
@@ -1852,7 +2119,7 @@ def prepare_precomputed_metadata(
 
 
 def load_precomputed_metadata(
-    rgi_id, years, product_source, feature_columns, spinup=False
+    rgi_id, years, product_source, feature_columns, spinup=False, sfc_spinup_years=None
 ):
     _check_product_source(product_source)
     path_prepared = prepared_metadata_dir(
@@ -1861,6 +2128,7 @@ def load_precomputed_metadata(
         product_source,
         feature_columns,
         spinup,
+        sfc_spinup_years,
     )
     manifest_path = os.path.join(path_prepared, f"{rgi_id}_metadata_manifest.json")
 
@@ -1889,27 +2157,42 @@ def load_precomputed_metadata(
     return metadata
 
 
-def generate_grid_multi_years(rgi_id, years, product_source, spinup=False):
+def generate_grid_multi_years(
+    rgi_id, years, product_source, spinup=False, sfc_spinup_years=None
+):
     """Assemble the multi-year grid of a glacier from its per-year grids, with the
-    spin-up months of the surface type when `spinup` (see `SPINUP_COLUMN`)."""
+    spin-up months of the surface type when `spinup` (see `SPINUP_COLUMN`), or with
+    the runs per window of `TILikeAlbedoModel` and their `sfc_spinup_years`-year
+    spin-up (see WINDOW_COLUMN)."""
     _check_product_source(product_source)
-    path_prepared = prepared_grid_dir_multi_years(rgi_id, years, product_source, spinup)
+    path_prepared = prepared_grid_dir_multi_years(
+        rgi_id, years, product_source, spinup, sfc_spinup_years
+    )
     path_prepared_df = os.path.join(path_prepared, f"{rgi_id}.parquet")
     p = Product(path_prepared_df)
     if not p.is_up_to_date():
         os.makedirs(path_prepared, exist_ok=True)
-        df_X_geod_rgi_id = GEODETIC_INPUT_FN[product_source](
-            rgi_id, years, spinup=spinup
-        )
+        if sfc_spinup_years is None:
+            df_X_geod_rgi_id = GEODETIC_INPUT_FN[product_source](
+                rgi_id, years, spinup=spinup
+            )
+        else:
+            df_X_geod_rgi_id = GEODETIC_INPUT_FN[product_source](
+                rgi_id, years, sfc_spinup_years=sfc_spinup_years
+            )
         df_X_geod_rgi_id.to_parquet(
             path_prepared_df, engine="pyarrow", compression="snappy"
         )
         p.gen_chk()
 
 
-def load_grid_multi_years(rgi_id, years, product_source, spinup=False):
+def load_grid_multi_years(
+    rgi_id, years, product_source, spinup=False, sfc_spinup_years=None
+):
     _check_product_source(product_source)
-    path_prepared = prepared_grid_dir_multi_years(rgi_id, years, product_source, spinup)
+    path_prepared = prepared_grid_dir_multi_years(
+        rgi_id, years, product_source, spinup, sfc_spinup_years
+    )
     path_prepared_df = os.path.join(path_prepared, f"{rgi_id}.parquet")
     # TODO: determine these based on features and metadata
     columns = [
@@ -1948,5 +2231,27 @@ def load_grid_multi_years(rgi_id, years, product_source, spinup=False):
     ]
     if spinup:
         columns = columns + [SPINUP_COLUMN, GRID_TREE_COLUMN]
+    if sfc_spinup_years is not None:
+        columns = columns + [SPINUP_COLUMN, GRID_TREE_COLUMN, WINDOW_COLUMN]
+        columns = columns + CALENDAR_COLUMNS
     df = pd.read_parquet(path_prepared_df, columns=columns)
     return df
+
+
+def windows_of_grid_multi_years(rgi_id, years, product_source, sfc_spinup_years):
+    """Windows (WINDOW_COLUMN) that the multi-year grid of `TILikeAlbedoModel` of a
+    glacier holds, sorted: those its generation did not drop
+    (`_geodetic_input_per_window`). Only that column is read."""
+    path = os.path.join(
+        prepared_grid_dir_multi_years(
+            rgi_id, years, product_source, sfc_spinup_years=sfc_spinup_years
+        ),
+        f"{rgi_id}.parquet",
+    )
+    if WINDOW_COLUMN not in pq.read_schema(path).names:
+        # Every window was dropped: the grid is empty
+        return []
+    return sorted(
+        int(k)
+        for k in pd.read_parquet(path, columns=[WINDOW_COLUMN])[WINDOW_COLUMN].unique()
+    )

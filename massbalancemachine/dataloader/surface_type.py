@@ -27,8 +27,18 @@ import numpy as np
 import pandas as pd
 import torch
 
-from data_processing.gridded_utils import GRID_TREE_COLUMN, SPINUP_COLUMN
-from data_processing.utils.hydro_year import stake_calendar_months
+from data_processing.gridded_utils import (
+    GRID_TREE_COLUMN,
+    SPINUP_COLUMN,
+    WINDOW_COLUMN,
+)
+from data_processing.utils.hydro_year import (
+    CALENDAR_COLUMNS,
+    CALENDAR_MONTH_COLUMN,
+    CALENDAR_YEAR_COLUMN,
+    month_order,
+    stake_calendar_months,
+)
 
 # The months of a geodetic grid after September, in its calendar YEAR
 GRID_PADDED_MONTHS = ["oct_", "nov_", "dec_"]
@@ -113,3 +123,168 @@ def grid_sequences(df):
     )
     spinup = df[SPINUP_COLUMN].values if SPINUP_COLUMN in df.columns else None
     return sequences_to_torch(seq, spinup)
+
+
+def run_month_index(run_id, month_order, spinup=None):
+    """`sfc` argument of `TILikeAlbedoModel`: the dense [run x month] layout of rows
+    that are not ordered in time (SFC_SPINUP_DESIGN.md section 5.5).
+
+    A run is a sequence of consecutive months started on bare ice at the start of its
+    first month: one stake measurement, or one geodetic window and grid cell, with
+    its spin-up months.
+
+    Args:
+        run_id (array-like): Run of every row, any hashable values.
+        month_order (array-like of int): Month of every row on a common monthly time
+            axis, e.g. calendar year * 12 + month number - 1. The months of a run must
+            be consecutive, each held by one row.
+        spinup (array-like of bool, optional): Spin-up rows, whose balance only
+            builds the state of the surface.
+
+    Returns a dict of torch tensors: `run` (int64, per row, 0 .. n_runs - 1, in the
+    order of first appearance), `month` (int64, per row, position in its run, 0 for
+    the first month), `lengths` (int64, per run, number of months) and `spinup` (bool
+    per row, or None).
+    """
+    run, _ = pd.factorize(np.asarray(run_id), sort=False)
+    run = run.astype(np.int64)
+    order = np.asarray(month_order, dtype=np.int64)
+    assert len(order) == len(run), "run_id and month_order differ in length."
+    n_runs = int(run.max()) + 1 if len(run) else 0
+    first = np.full(n_runs, np.iinfo(np.int64).max)
+    last = np.full(n_runs, np.iinfo(np.int64).min)
+    np.minimum.at(first, run, order)
+    np.maximum.at(last, run, order)
+    lengths = last - first + 1 if n_runs else np.zeros(0, dtype=np.int64)
+    counts = np.bincount(run, minlength=n_runs)
+    month = order - first[run] if n_runs else np.zeros(0, dtype=np.int64)
+    flat = run * (int(lengths.max()) if n_runs else 0) + month
+    assert len(np.unique(flat)) == len(
+        flat
+    ), "Some rows repeat the month of another row of the same run."
+    assert np.array_equal(
+        counts, lengths
+    ), f"{int((counts != lengths).sum())} runs have gaps in their months."
+    return {
+        "run": torch.from_numpy(run),
+        "month": torch.from_numpy(month.astype(np.int64)),
+        "lengths": torch.from_numpy(lengths.astype(np.int64)),
+        "spinup": (
+            torch.from_numpy(np.asarray(spinup, dtype=bool))
+            if spinup is not None
+            else None
+        ),
+    }
+
+
+def stake_runs(df):
+    """`sfc` argument of `TILikeAlbedoModel` for a stake table with the multi-year
+    spin-up of the surface type (`_sfc5` tables, `transform_to_monthly` with
+    `spinup_years`): one run per measurement `ID`, its spin-up rows from the 1st of
+    October then its own months, on the axis of the calendar columns
+    (`utils.hydro_year.CALENDAR_COLUMNS`), see `run_month_index`.
+
+    `df` must hold every row of each of its measurements, which the stake batches (one
+    glacier, or all the stakes) do: a run is never split. This is checked here: every
+    run starts on a 1st of October with a spin-up row, its spin-up rows come before its
+    own months, and it has `N_MONTHS` months of its own.
+    """
+    missing = [c for c in CALENDAR_COLUMNS + [SPINUP_COLUMN] if c not in df.columns]
+    assert not missing, (
+        f"The stake table has no {missing}: it is not a table with the multi-year "
+        "spin-up of the surface type (`_sfc5`)."
+    )
+    spinup = df[SPINUP_COLUMN].to_numpy(dtype=bool)
+    order = month_order(
+        df[CALENDAR_YEAR_COLUMN].values, df[CALENDAR_MONTH_COLUMN].values
+    )
+    sfc = run_month_index(df["ID"].values, order, spinup)
+    if len(df) == 0:
+        return sfc
+    run = sfc["run"].numpy()
+    month = sfc["month"].numpy()
+    n_runs = len(sfc["lengths"])
+    first = month == 0
+    assert (
+        spinup[first].all()
+        and (df[CALENDAR_MONTH_COLUMN].to_numpy()[first] == 10).all()
+        and np.bincount(run[first], minlength=n_runs).min() == 1
+    ), "Some runs do not start on a 1st of October with a spin-up row: a measurement is split."
+    last_spinup = np.full(n_runs, -1)
+    np.maximum.at(last_spinup, run[spinup], month[spinup])
+    first_own = np.full(n_runs, np.iinfo(np.int64).max)
+    np.minimum.at(first_own, run[~spinup], month[~spinup])
+    own = np.bincount(run[~spinup], minlength=n_runs)
+    assert (
+        last_spinup + 1 == first_own
+    ).all(), (
+        "Some runs have no months of their own, or spin-up rows among their own months."
+    )
+    if "N_MONTHS" in df.columns:
+        n_months = np.zeros(n_runs, dtype=np.int64)
+        n_months[run] = df["N_MONTHS"].to_numpy(dtype=np.int64)
+        assert (own == n_months).all(), "Some measurements miss some of their months."
+    return sfc
+
+
+def grid_runs(df):
+    """`sfc` argument of `TILikeAlbedoModel` for a geodetic grid with the runs per window
+    (`gridded_utils.load_grid_multi_years` with `sfc_spinup_years`, SFC_SPINUP_DESIGN.md
+    section 7.2): one run per window (`gridded_utils.WINDOW_COLUMN`) and grid cell
+    (`GRID_TREE`, `POINT_LAT`, `POINT_LON`), its spin-up rows from the 1st of October
+    then the months of its window, on the axis of the calendar columns
+    (`utils.hydro_year.CALENDAR_COLUMNS`), see `run_month_index`.
+
+    `df` must be the whole grid of the glacier, as the geodetic batches are: a run is
+    never split. This is checked here: every run starts on a 1st of October with a
+    spin-up row, its spin-up rows come before the months of its window, it has months
+    of its window, and all the runs of a window have the same months.
+    """
+    missing = [
+        c
+        for c in CALENDAR_COLUMNS + [SPINUP_COLUMN, WINDOW_COLUMN]
+        if c not in df.columns
+    ]
+    assert not missing, (
+        f"The geodetic grid has no {missing}: it is not a grid with the runs per "
+        "window of TILikeAlbedoModel (`_sfc<N>`)."
+    )
+    keys = [WINDOW_COLUMN, GRID_TREE_COLUMN, "POINT_LAT", "POINT_LON"]
+    run_id = (
+        df.groupby([k for k in keys if k in df.columns], sort=False).ngroup().to_numpy()
+    )
+    spinup = df[SPINUP_COLUMN].to_numpy(dtype=bool)
+    order = month_order(
+        df[CALENDAR_YEAR_COLUMN].values, df[CALENDAR_MONTH_COLUMN].values
+    )
+    sfc = run_month_index(run_id, order, spinup)
+    if len(df) == 0:
+        return sfc
+    run = sfc["run"].numpy()
+    month = sfc["month"].numpy()
+    n_runs = len(sfc["lengths"])
+    first = month == 0
+    assert (
+        spinup[first].all()
+        and (df[CALENDAR_MONTH_COLUMN].to_numpy()[first] == 10).all()
+        and np.bincount(run[first], minlength=n_runs).min() == 1
+    ), "Some runs do not start on a 1st of October with a spin-up row: a run is split."
+    last_spinup = np.full(n_runs, -1)
+    np.maximum.at(last_spinup, run[spinup], month[spinup])
+    first_own = np.full(n_runs, np.iinfo(np.int64).max)
+    np.minimum.at(first_own, run[~spinup], month[~spinup])
+    assert (
+        last_spinup + 1 == first_own
+    ).all(), "Some runs have no months of their window, or spin-up rows among them."
+    # The runs of a window cover the same months: no cell is missing a year
+    start = np.full(n_runs, np.iinfo(np.int64).max)
+    np.minimum.at(start, run, order)
+    window = np.zeros(n_runs, dtype=np.int64)
+    window[run] = df[WINDOW_COLUMN].to_numpy(dtype=np.int64)
+    span = pd.DataFrame(
+        {"window": window, "start": start, "length": sfc["lengths"].numpy()}
+    )
+    assert (
+        span.groupby("window")[["start", "length"]].nunique().max().max() == 1
+    ), "The runs of a window do not all cover the same months: a run is split."
+    return sfc

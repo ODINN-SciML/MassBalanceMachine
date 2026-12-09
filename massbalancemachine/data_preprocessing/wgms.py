@@ -22,10 +22,25 @@ def processed_stakes_folder():
     return os.path.join(wgms_folder(), "processed")
 
 
-def processed_features_stakes_path(rgi_region, spinup=False):
+def spinup_suffix(spinup=False, spinup_years=None):
+    """Suffix of the file name of a monthly stake table: '_sfc' with the one-year
+    spin-up of the surface type (`spinup`), '_sfc<N>' with the `spinup_years`-year
+    spin-up of `TILikeAlbedoModel` (e.g. '_sfc5'), '' without spin-up."""
+    assert not (spinup and spinup_years is not None), (
+        "spinup (one-year spin-up) and spinup_years (multi-year spin-up) exclude each "
+        "other."
+    )
+    if spinup_years is not None:
+        return f"_sfc{int(spinup_years)}"
+    return "_sfc" if spinup else ""
+
+
+def processed_features_stakes_path(rgi_region, spinup=False, spinup_years=None):
     """The monthly stake table of `rgi_region`, and with `spinup` the one with the
-    spin-up rows of the surface type (see `transform_to_monthly`)."""
-    suffix = f"_v{STAKE_TABLE_VERSION}" + ("_sfc" if spinup else "")
+    spin-up rows of the surface type (see `transform_to_monthly`), with
+    `spinup_years` the one with the multi-year spin-up rows of `TILikeAlbedoModel`
+    (`_sfc5` for 5 years)."""
+    suffix = f"_v{STAKE_TABLE_VERSION}" + spinup_suffix(spinup, spinup_years)
     if rgi_region is None:
         return os.path.join(processed_stakes_folder(), f"all{suffix}.csv")
     else:
@@ -52,14 +67,15 @@ def default_monthly_config():
     )
 
 
-def load_monthly_data(rgi_region, cfg=None, spinup=False):
+def load_monthly_data(rgi_region, cfg=None, spinup=False, spinup_years=None):
     """The monthly stake table of an RGI region, one row per month of every
     measurement, built from the WGMS database on first use and read from the data tree
     afterwards. `cfg` defaults to `default_monthly_config()`. With `spinup`, the
     table also has the spin-up rows of the surface type, see
     `data_processing.transform_to_monthly.transform_to_monthly`; it is a table of its
-    own."""
-    path = processed_features_stakes_path(rgi_region, spinup)
+    own. With `spinup_years`, the table (of its own, `_sfc<N>`) has the multi-year
+    spin-up rows of `TILikeAlbedoModel` and the calendar columns."""
+    path = processed_features_stakes_path(rgi_region, spinup, spinup_years)
     product = Product(path)
     if not product.is_up_to_date():
         build_monthly_data(
@@ -67,12 +83,13 @@ def load_monthly_data(rgi_region, cfg=None, spinup=False):
             default_monthly_config() if cfg is None else cfg,
             rgi_region,
             spinup=spinup,
+            spinup_years=spinup_years,
         )
         product.gen_chk()
     return pd.read_csv(path)
 
 
-def build_monthly_data(data, cfg, rgi_region=None, spinup=False):
+def build_monthly_data(data, cfg, rgi_region=None, spinup=False, spinup_years=None):
 
     assert (
         rgi_region is not None
@@ -82,8 +99,9 @@ def build_monthly_data(data, cfg, rgi_region=None, spinup=False):
         prepare_points(data, rgi_region),
         cfg,
         rgi_region,
-        processed_features_stakes_path(rgi_region, spinup),
+        processed_features_stakes_path(rgi_region, spinup, spinup_years),
         spinup=spinup,
+        spinup_years=spinup_years,
     )
 
 
@@ -455,16 +473,23 @@ def prepare_points(data, rgi_region):
     return data.drop(columns=["WGMS_ID"])
 
 
-def points_to_monthly(data, cfg, rgi_region, path, spinup=False):
+def points_to_monthly(data, cfg, rgi_region, path, spinup=False, spinup_years=None):
     """Add the topographical and climate features to the stake measurements `data` of
     `rgi_region` (filtered with `filter_points`), convert them to the monthly table and
     write it to `path`. With `spinup`, the table has the spin-up rows of the surface
     type: the months from the 1st of October to the start of every measurement, at
-    its location (see `data_processing.transform_to_monthly.transform_to_monthly`)."""
+    its location (see `data_processing.transform_to_monthly.transform_to_monthly`).
+    With `spinup_years`, it has the multi-year spin-up rows of `TILikeAlbedoModel`
+    instead, and the calendar columns (`utils.hydro_year.CALENDAR_COLUMNS`)."""
 
     region_name = get_region_name(rgi_region)
     dataset = Dataset(
-        cfg, data=data, region_name=region_name, region_id=rgi_region, spinup=spinup
+        cfg,
+        data=data,
+        region_name=region_name,
+        region_id=rgi_region,
+        spinup=spinup,
+        spinup_years=spinup_years,
     )
 
     voi_topographical = ["aspect", "slope", "svf"]

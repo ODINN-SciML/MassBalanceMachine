@@ -24,7 +24,14 @@ from data_processing.gswp3_w5e5 import (
     REPLACED_COLUMNS,
 )
 from data_processing.utils import _rebuild_month_index
-from dataloader.surface_type import stake_sequences, grid_sequences
+from dataloader.surface_type import (
+    stake_sequences,
+    grid_sequences,
+    stake_runs,
+    grid_runs,
+)
+from data_processing.utils.hydro_year import CALENDAR_COLUMNS
+from config import SURFACE_TYPE_ALBEDO, surface_type_mode
 from data_processing.gridded_utils import (
     create_gridded_features_RGI,
     create_gridded_features_PGO,
@@ -48,7 +55,10 @@ from data_processing.gridded_utils import (
     load_precomputed_metadata,
     prepare_precomputed_metadata,
     spinup_years_calendar,
+    window_spinup_too_early,
+    windows_of_grid_multi_years,
     GEODETIC_INPUT_FN,
+    WINDOW_COLUMN,
     WINDOWED_SOURCES,
 )
 from data_processing.pgo import pgo_target_file, geodetic_target_PGO, table_RGI62_to_PGO
@@ -355,6 +365,13 @@ class GeoDataLoader:
         geodeticSourceOptions: dict = None,  # extra options handed to the geodetic target of `geodeticSource`, keyed by source when several are given; see `_prepareGeoDataWindowed`
     ) -> None:
         self.cfg = cfg
+        # Runs of the stakes of TILikeAlbedoModel per glacier, see
+        # `_metadata_groups_stakes`
+        self._sfcRunsCache = {}
+        # With TILikeAlbedoModel, the windows of the grid of every glacier that are
+        # kept, and the windows its grid was generated on, see `_syncAlbedoWindows`
+        self._windowIds = {}
+        self._gridPeriods = {}
         self.glacierList = (
             glacierList.copy() if glacierList is not None else None
         )  # Copy for shuffling
@@ -466,7 +483,7 @@ class GeoDataLoader:
                     ):
                         self.df_X_geod[rgi_id] = self._withClimate(
                             geodetic_input_Hugonnet21(
-                                rgi_id, years=self.years, spinup=self._surfaceType()
+                                rgi_id, years=self.years, **self._gridSpinup()
                             )
                         )
                 elif self.isWindowed:
@@ -480,7 +497,7 @@ class GeoDataLoader:
                             geodetic_input(
                                 glacier_id,
                                 time_range=self.periods_per_glacier[glacier_id],
-                                spinup=self._surfaceType(),
+                                **self._gridSpinup(),
                             )
                         )
                 else:
@@ -496,14 +513,16 @@ class GeoDataLoader:
                             rgi_id,
                             self.years,
                             "Hugonnet21",
-                            spinup=self._surfaceType(),
+                            **self._gridSpinup(),
                         )
+                        if self._emptyAlbedoGrid(rgi_id, self.years, "Hugonnet21"):
+                            continue
                         prepare_precomputed_metadata(
                             rgi_id,
                             self.years,
                             "Hugonnet21",
                             self.cfg.featureColumns,
-                            spinup=self._surfaceType(),
+                            **self._gridSpinup(),
                         )
                 elif self.isWindowed:
                     print(f"Preparing {self.geodeticSource} geodetic grids")
@@ -514,17 +533,25 @@ class GeoDataLoader:
                             glacier_id,
                             self.periods_per_glacier[glacier_id],
                             self.sourceOf(glacier_id),
-                            spinup=self._surfaceType(),
+                            **self._gridSpinup(),
                         )
+                        if self._emptyAlbedoGrid(
+                            glacier_id,
+                            self.periods_per_glacier[glacier_id],
+                            self.sourceOf(glacier_id),
+                        ):
+                            continue
                         prepare_precomputed_metadata(
                             glacier_id,
                             self.periods_per_glacier[glacier_id],
                             self.sourceOf(glacier_id),
                             self.cfg.featureColumns,
-                            spinup=self._surfaceType(),
+                            **self._gridSpinup(),
                         )
                 else:
                     raise ValueError(f"Unknown geodetic source {self.geodeticSource}.")
+            if self._albedoSurfaceType() and self.geodeticSource is not None:
+                self._syncAlbedoWindows()
 
         if not noGeo and self.df_X_geod is not None:
             self.precomputed_meta = {}
@@ -765,6 +792,8 @@ class GeoDataLoader:
             windows = {}
             for glacier_id in glacier_ids:
                 tmp = dfGeo[dfGeo.RGIId == glacier_id].sort_values("FROM_DATE")
+                if len(tmp) > 0 and self._albedoSurfaceType():
+                    tmp = self._dropEarlyWindows(glacier_id, tmp)
                 if len(tmp) > 0:
                     windows[glacier_id] = tmp
             time_ranges = {
@@ -797,6 +826,91 @@ class GeoDataLoader:
         self.glaciersAllWithGeo = list(
             set(self.glaciersWithGeo).union(self.glaciersValWithGeo)
         )
+
+    def _dropEarlyWindows(self, glacier_id: str, windows: pd.DataFrame) -> pd.DataFrame:
+        """The geodetic windows (rows with FROM_DATE and TO_DATE) of a glacier without
+        those whose spin-up from bare ice would start before 1 October 1950 with
+        `TILikeAlbedoModel` (`gridded_utils.window_spinup_too_early`,
+        SFC_SPINUP_DESIGN.md section 7.3), with a printed message."""
+        early = np.array(
+            [
+                window_spinup_too_early((start, end), self.cfg.sfc_spinup_years)
+                for start, end in zip(windows.FROM_DATE.values, windows.TO_DATE.values)
+            ],
+            dtype=bool,
+        )
+        if early.any():
+            dropped = ", ".join(
+                f"{pd.Timestamp(a).date()} - {pd.Timestamp(b).date()}"
+                for a, b in zip(
+                    windows.FROM_DATE.values[early], windows.TO_DATE.values[early]
+                )
+            )
+            print(
+                f"Surface type: {early.sum()} of {len(windows)} geodetic windows of "
+                f"{glacier_id} dropped, their {self.cfg.sfc_spinup_years}-year spin-up "
+                f"would start before 1950-10: {dropped}."
+            )
+        return windows[~early]
+
+    def _syncAlbedoWindows(self) -> None:
+        """With `TILikeAlbedoModel`, keep the geodetic windows of every glacier that its
+        grid holds: the generation of the grid drops the windows whose spin-up has a
+        month without climate (`gridded_utils._geodetic_input_per_window`). Their
+        targets, errors and areas are dropped with them, and a glacier left without a
+        window is removed from the glaciers with geodetic data. The windows kept are
+        recorded in `_windowIds`, for `_geoWindowWeights`."""
+        for glacierId in list(self.glaciersAllWithGeo):
+            periods = self.periods_per_glacier[glacierId]
+            if self.df_X_geod is not None:
+                df = self.df_X_geod[glacierId]
+                held = set(df[WINDOW_COLUMN].unique()) if WINDOW_COLUMN in df else set()
+            else:
+                held = set(
+                    windows_of_grid_multi_years(
+                        glacierId,
+                        self._gridKey(glacierId),
+                        self.sourceOf(glacierId),
+                        self.cfg.sfc_spinup_years,
+                    )
+                )
+            # A Hugonnet21 grid also holds units without target (its additional years)
+            kept = [k for k in range(len(periods)) if k in held]
+            if len(kept) < len(periods):
+                print(
+                    f"Surface type: {len(periods) - len(kept)} geodetic windows of "
+                    f"{glacierId} dropped, their spin-up has months without climate."
+                )
+            self.periods_per_glacier[glacierId] = [periods[k] for k in kept]
+            self.y_target_geo[glacierId] = self.y_target_geo[glacierId][kept]
+            self.err_target_geo[glacierId] = self.err_target_geo[glacierId][kept]
+            if glacierId in self.geodeticAreas:
+                self.geodeticAreas[glacierId] = self.geodeticAreas[glacierId][kept]
+            self._windowIds[glacierId] = kept
+            if self.isWindowed:
+                self._gridPeriods[glacierId] = periods
+            if len(kept) == 0:
+                for glaciers in (
+                    self.glaciersWithGeo,
+                    self.glaciersValWithGeo,
+                    self.glaciersAllWithGeo,
+                ):
+                    if glacierId in glaciers:
+                        glaciers.remove(glacierId)
+
+    def _emptyAlbedoGrid(self, glacierId: str, years, source: str) -> bool:
+        """Whether the grid of `TILikeAlbedoModel` of a glacier lost all its windows at
+        its generation (see `_syncAlbedoWindows`); always False with another model."""
+        return self._albedoSurfaceType() and not windows_of_grid_multi_years(
+            glacierId, years, source, self.cfg.sfc_spinup_years
+        )
+
+    def _gridKey(self, glacierId: str):
+        """`years` argument of the multi-year grid functions of a glacier: the years of
+        the Hugonnet21 grids, the windows of the glacier for a windowed source."""
+        if self.geodeticSource == "Hugonnet21":
+            return self.years
+        return self._gridPeriods.get(glacierId, self.periods_per_glacier[glacierId])
 
     def sourceOf(self, glacierId: str) -> str:
         """Geodetic source whose grids and target a glacier uses, `glacierId` being
@@ -854,14 +968,14 @@ class GeoDataLoader:
         if self.df_X_geod is None:
             if self.geodeticSource == "Hugonnet21":
                 df_X_geod = load_grid_multi_years(
-                    g, self.years, "Hugonnet21", spinup=self._surfaceType()
+                    g, self.years, "Hugonnet21", **self._gridSpinup()
                 )
             else:
                 df_X_geod = load_grid_multi_years(
                     g,
-                    self.periods_per_glacier[g],
+                    self._gridKey(g),
                     self.sourceOf(g),
-                    spinup=self._surfaceType(),
+                    **self._gridSpinup(),
                 )
             df_X_geod = self._withClimate(df_X_geod)
             precomputed_meta = self._metadata_groups(df_X_geod)
@@ -948,13 +1062,35 @@ class GeoDataLoader:
         self.indGlacierAllGeo = 0
 
     def _surfaceType(self) -> bool:
-        """Whether the model has a surface type, see `cli.common.setSurfaceType`."""
-        return getattr(self.cfg, "surface_type", False)
+        """Whether the model has the surface type of `TILikeSfcModel` (one-year
+        spin-up, hydrological-year sequences), see `cli.common.setSurfaceType`."""
+        return surface_type_mode(self.cfg) == "hydro_year"
+
+    def _albedoSurfaceType(self) -> bool:
+        """Whether the model is a `TILikeAlbedoModel` (multi-year spin-up, runs per
+        measurement), see `cli.common.setSurfaceType`."""
+        return surface_type_mode(self.cfg) == SURFACE_TYPE_ALBEDO
+
+    def _gridSpinup(self) -> dict:
+        """Keyword arguments of the geodetic grid functions of `gridded_utils`
+        (`load_grid_multi_years`, `geodetic_input_*`, ...) for the surface type of the
+        model: `spinup` for `TILikeSfcModel` (or none), `sfc_spinup_years` for
+        `TILikeAlbedoModel`, whose grids have the runs per window (`_sfc<N>`)."""
+        if self._albedoSurfaceType():
+            return {"sfc_spinup_years": self.cfg.sfc_spinup_years}
+        return {"spinup": self._surfaceType()}
 
     def _gridYearsHugonnet(self):
         """Years of the Hugonnet21 grids to generate: `self.years`, and with a
         surface type the years whose October to December it spins up on, see
-        `gridded_utils.spinup_years_calendar`."""
+        `gridded_utils.spinup_years_calendar`. With `TILikeAlbedoModel`, the years of the
+        multi-year spin-up of every unit of `gridded_utils.hugonnet21_units`."""
+        if self._albedoSurfaceType():
+            return sorted(
+                set(self.years).union(
+                    spinup_years_calendar(self.years, self.cfg.sfc_spinup_years)
+                )
+            )
         if not self._surfaceType():
             return self.years
         return sorted(set(self.years).union(spinup_years_calendar(self.years)))
@@ -971,9 +1107,16 @@ class GeoDataLoader:
                 "built with the spin-up of `transform_to_monthly` (column "
                 f"{SPINUP_COLUMN}). Only the WGMS source manager builds it so far."
             )
+        if df is not None and self._albedoSurfaceType():
+            missing = [c for c in [SPINUP_COLUMN] + CALENDAR_COLUMNS if c not in df]
+            assert not missing, (
+                "TILikeAlbedoModel needs the stake table with the multi-year spin-up "
+                f"of every measurement (`_sfc{self.cfg.sfc_spinup_years}`), but "
+                f"{missing} are missing. Only the WGMS source manager builds it so far."
+            )
         return df
 
-    def _metadata_groups_stakes(self, df):
+    def _metadata_groups_stakes(self, df, cache_key=None):
         feature_columns = self.cfg.featureColumns
         non_feature_columns = df.columns.difference(feature_columns)
         if "ELEVATION_DIFFERENCE" in feature_columns:
@@ -997,6 +1140,21 @@ class GeoDataLoader:
         if self._surfaceType():
             # Time order of the rows for the surface type of the model
             ret["sfc"] = stake_sequences(df, self.months_head_pad)
+        elif self._albedoSurfaceType():
+            # Runs of the measurements, with their spin-up months. A batch holds
+            # whole measurements (one glacier, or all the stakes): `stake_runs`
+            # checks that no run is split. Cached per glacier like the order of the
+            # geodetic grids: the stakes of a glacier are the same at every step
+            if cache_key is None or cache_key not in self._sfcRunsCache:
+                sfc = stake_runs(df)
+                if cache_key is not None:
+                    self._sfcRunsCache[cache_key] = sfc
+            else:
+                sfc = self._sfcRunsCache[cache_key]
+            assert len(sfc["run"]) == len(
+                df
+            ), "the stakes of the glacier changed since their runs were computed"
+            ret["sfc"] = sfc
         return ret
 
     def stakes(self, glacierName: str, overwriteDf: pd.DataFrame = None):
@@ -1021,12 +1179,20 @@ class GeoDataLoader:
         X = overwriteDf if overwriteDf is not None else self.trainStakesDf
         if not self.allStakesPerIter:
             X = X[X[self.keyGlacierSel] == glacierName]
-            precomputed_meta = self._metadata_groups_stakes(X)
+            if overwriteDf is None:
+                cache_key = ("train", glacierName)
+            elif overwriteDf is self.valStakesDf:
+                cache_key = ("val", glacierName)
+            else:
+                cache_key = None
+            precomputed_meta = self._metadata_groups_stakes(X, cache_key)
         else:
             if overwriteDf is None:
                 precomputed_meta = self.precomputed_meta_stakes
             else:
-                precomputed_meta = self._metadata_groups_stakes(X)
+                precomputed_meta = self._metadata_groups_stakes(
+                    X, ("val", None) if overwriteDf is self.valStakesDf else None
+                )
 
         return self._extract_stakes(X, precomputed_meta)
 
@@ -1233,27 +1399,27 @@ class GeoDataLoader:
             if self.geodeticSource == "Hugonnet21":
                 years = self.years
                 df_X_geod = load_grid_multi_years(
-                    glacierName, years, "Hugonnet21", spinup=self._surfaceType()
+                    glacierName, years, "Hugonnet21", **self._gridSpinup()
                 )
                 precomputed_meta = load_precomputed_metadata(
                     glacierName,
                     years,
                     "Hugonnet21",
                     self.cfg.featureColumns,
-                    spinup=self._surfaceType(),
+                    **self._gridSpinup(),
                 )
             elif self.isWindowed:
-                years = self.periods_per_glacier[glacierName]
+                years = self._gridKey(glacierName)
                 source = self.sourceOf(glacierName)
                 df_X_geod = load_grid_multi_years(
-                    glacierName, years, source, spinup=self._surfaceType()
+                    glacierName, years, source, **self._gridSpinup()
                 )
                 precomputed_meta = load_precomputed_metadata(
                     glacierName,
                     years,
                     source,
                     self.cfg.featureColumns,
-                    spinup=self._surfaceType(),
+                    **self._gridSpinup(),
                 )
             # else:
             #     df_X_geod = create_geodetic_input(
@@ -1312,6 +1478,18 @@ class GeoDataLoader:
                 df_X_geod
             ), "the grid of the glacier changed since its time order was computed"
             precomputed_meta["sfc"] = sfc
+        elif self._albedoSurfaceType():
+            # Runs of the grid, one per window and cell, with their spin-up months
+            # (`grid_runs` checks that none is split). Cached per glacier like the
+            # time order above
+            cache = self.__dict__.setdefault("_sfcCache", {})
+            if glacierName not in cache:
+                cache[glacierName] = grid_runs(df_X_geod)
+            sfc = cache[glacierName]
+            assert len(sfc["run"]) == len(
+                df_X_geod
+            ), "the grid of the glacier changed since its runs were computed"
+            precomputed_meta["sfc"] = sfc
 
         err = self.err_target_geo[glacierName]
         window_weights = self._geoWindowWeights(glacierName, metadata)
@@ -1348,7 +1526,11 @@ class GeoDataLoader:
         """
         if glacierName not in self._window_weights:
             self._window_weights[glacierName] = torch.from_numpy(
-                geodetic_window_weights(metadata, self.periods_per_glacier[glacierName])
+                geodetic_window_weights(
+                    metadata,
+                    self.periods_per_glacier[glacierName],
+                    self._windowIds.get(glacierName),
+                )
             )
         return self._window_weights[glacierName]
 

@@ -50,9 +50,9 @@ def combined_stakes_folder(rgi_region):
     return os.path.join(get_data_path(), "stakes", "combined", f"region_{rgi_region}")
 
 
-def combined_monthly_path(rgi_region, sources, spinup=False):
+def combined_monthly_path(rgi_region, sources, spinup=False, spinup_years=None):
     suffix = f"_v{data_preprocessing.wgms.STAKE_TABLE_VERSION}" + (
-        "_sfc" if spinup else ""
+        data_preprocessing.wgms.spinup_suffix(spinup, spinup_years)
     )
     return os.path.join(
         combined_stakes_folder(rgi_region), "+".join(sources) + suffix + ".csv"
@@ -158,7 +158,9 @@ def combine_points(rgi_region, sources):
     return drop_duplicate_measurements(drop_identical_measurements(points))
 
 
-def load_monthly_data(rgi_region, sources=None, cfg=None, spinup=False):
+def load_monthly_data(
+    rgi_region, sources=None, cfg=None, spinup=False, spinup_years=None
+):
     """The monthly stake table of an RGI region combining the stake measurements of
     `sources` (default `DEFAULT_STAKE_SOURCES`), built on first use and read from the data
     tree afterwards. With WGMS alone, it is the table of
@@ -166,20 +168,37 @@ def load_monthly_data(rgi_region, sources=None, cfg=None, spinup=False):
     source of each measurement in the column SOURCE, is written next to the monthly
     table. `cfg` defaults to `data_preprocessing.wgms.default_monthly_config()`. With
     `spinup`, the table (one of its own) has the spin-up rows of the surface type, see
-    `data_processing.transform_to_monthly.transform_to_monthly`."""
+    `data_processing.transform_to_monthly.transform_to_monthly`. With `spinup_years`,
+    the table (`_sfc<N>`, of its own) has the multi-year spin-up rows of
+    `TILikeAlbedoModel` and the calendar columns; the combined point table is then
+    only written when missing (it is the same for every table of the sources), and
+    a message tells if it differs from the points the table is built from."""
     sources = list(sources or DEFAULT_STAKE_SOURCES)
     assert len(set(sources)) == len(sources), f"Stake sources repeated: {sources}"
     if sources == ["wgms"]:
-        return data_preprocessing.wgms.load_monthly_data(rgi_region, cfg, spinup)
+        return data_preprocessing.wgms.load_monthly_data(
+            rgi_region, cfg, spinup, spinup_years
+        )
 
     assert isinstance(
         rgi_region, int
     ), "Stake sources can only be combined for a single RGI region at a time."
-    path = combined_monthly_path(rgi_region, sources, spinup)
+    path = combined_monthly_path(rgi_region, sources, spinup, spinup_years)
     product = Product(path)
     if not product.is_up_to_date():
         points = combine_points(rgi_region, sources)
-        points.to_csv(combined_points_path(rgi_region, sources), index=False)
+        points_path = combined_points_path(rgi_region, sources)
+        if spinup_years is None:
+            points.to_csv(points_path, index=False)
+        elif not os.path.exists(points_path):
+            points.to_csv(points_path, index=False)
+        else:
+            with open(points_path) as f:
+                if f.read() != points.to_csv(index=False):
+                    print(
+                        f"Warning: the combined points {points_path} differ from the "
+                        "points the table is built from; the file is left unchanged."
+                    )
         print(
             "Stake measurements per source:",
             points.SOURCE.value_counts().to_dict(),
@@ -190,6 +209,7 @@ def load_monthly_data(rgi_region, sources=None, cfg=None, spinup=False):
             rgi_region,
             path,
             spinup=spinup,
+            spinup_years=spinup_years,
         )
         product.gen_chk()
     return pd.read_csv(path)

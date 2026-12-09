@@ -37,7 +37,11 @@ import geopandas as gpd
 
 from data_processing.glacier_utils import get_region_shape_file
 from data_processing.gridded_utils import MONTH_TO_ID
-from data_processing.utils.hydro_year import stake_calendar_months
+from data_processing.utils.hydro_year import (
+    CALENDAR_COLUMNS,
+    stake_calendar_months,
+    table_calendar_months,
+)
 
 CLIMATE_SOURCES = ("era5land", "gswp3_w5e5")
 DEFAULT_CLIMATE_SOURCE = "era5land"
@@ -122,12 +126,19 @@ def calendar_months(df, grid):
 
     - a stake table (`grid=False`) runs over hydrological years padded on both sides,
       dated by `utils.hydro_year.stake_calendar_months` as
-      `get_climate_data._create_date_range` dates them;
+      `get_climate_data._create_date_range` dates them, or by its calendar columns
+      when it has them (`utils.hydro_year.CALENDAR_COLUMNS`, multi-year spin-up);
     - a geodetic grid (`grid=True`) runs over calendar years: every token of a row is in
       its YEAR, numbered by `gridded_utils.MONTH_TO_ID`, as `geodetic_window_weights`
-      reads them."""
+      reads them, or is dated by its calendar columns when it has them (the grids of
+      `TILikeAlbedoModel`, `gridded_utils.WINDOW_COLUMN`)."""
     year = df.YEAR.astype(int)
-    if grid:
+    if all(c in df.columns for c in CALENDAR_COLUMNS):
+        # A stake table with the multi-year spin-up, or a grid with the runs per
+        # window: its calendar columns
+        cal_year, month = table_calendar_months(df)
+        months = pd.Series(cal_year * 12 + month - 1, index=df.index)
+    elif grid:
         months = year * 12 + df.MONTHS.map(MONTH_TO_ID) - 1
     else:
         cal_year, month = stake_calendar_months(year, df.MONTHS)

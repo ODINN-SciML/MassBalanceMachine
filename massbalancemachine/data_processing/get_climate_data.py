@@ -24,6 +24,8 @@ from data_processing.utils.hydro_year import (
     months_hydro_year,
     _rebuild_month_index,
     is_spinup_token,
+    CALENDAR_MONTH_COLUMN,
+    CALENDAR_YEAR_COLUMN,
 )
 
 
@@ -227,6 +229,74 @@ def _get_monthly_climate_features(
     if output_fname is not None:
         result.to_csv(output_fname, index=False)
     return result
+
+
+def monthly_climate_of_rows(
+    ds_climate: xr.Dataset,
+    rows: pd.DataFrame,
+    vois_climate: list,
+    chunk_size: int = 200_000,
+) -> pd.DataFrame:
+    """Climate `vois_climate` of monthly rows at their location and calendar month:
+    the spin-up rows of the multi-year spin-up of the surface type
+    (`transform_to_monthly` with `spinup_years`), whose months lie outside the
+    hydrological-year columns of the climate features.
+
+    `rows` has `POINT_LAT`, `POINT_LON` and the calendar columns `CALENDAR_YEAR`,
+    `CALENDAR_MONTH`. Every value is taken at the nearest cell and month of
+    `ds_climate`, as the columns of `climate_features_from_datasets`. A variable
+    `<v>_sum` is the monthly sum of the daily mean `<v>`, `<v>` times the number of
+    days of the calendar month (the hydrological-year columns use the days of the
+    month in `YEAR`, which only differs for February). Returns a DataFrame of the
+    `vois_climate` columns aligned with `rows`.
+    """
+    sums = [v for v in vois_climate if v.endswith("_sum")]
+    base = list(
+        dict.fromkeys(
+            [v for v in vois_climate if v not in sums] + [v[:-4] for v in sums]
+        )
+    )
+    dates = pd.to_datetime(
+        {
+            "year": rows[CALENDAR_YEAR_COLUMN].to_numpy(dtype=np.int64),
+            "month": rows[CALENDAR_MONTH_COLUMN].to_numpy(dtype=np.int64),
+            "day": 1,
+        }
+    )
+    query = pd.DataFrame(
+        {
+            "POINT_LAT": rows["POINT_LAT"].to_numpy(dtype=float),
+            "POINT_LON": rows["POINT_LON"].to_numpy(dtype=float),
+            "Date": dates.to_numpy(),
+            "POINT_ID": rows.get(
+                "POINT_ID", pd.Series(np.nan, index=rows.index)
+            ).to_numpy(),
+            "GLACIER": rows.get(
+                "RGIId", pd.Series(np.nan, index=rows.index)
+            ).to_numpy(),
+        }
+    )
+    parts = []
+    for begin in range(0, len(query), chunk_size):
+        part = _process_climate_data(
+            ds_climate,
+            query.iloc[begin : begin + chunk_size].reset_index(drop=True),
+            months_tail_pad=[],
+            months_head_pad=[],
+            monthly=True,
+            vois_climate=base,
+        )
+        parts.append(part[base])
+    climate = (
+        pd.concat(parts, ignore_index=True)
+        if parts
+        else pd.DataFrame(columns=base, dtype=float)
+    )
+    days = dates.dt.days_in_month.to_numpy()
+    for v in sums:
+        climate[v] = climate[v[:-4]].to_numpy() * days
+    climate.index = rows.index
+    return climate[vois_climate]
 
 
 def get_first_last_month(df):

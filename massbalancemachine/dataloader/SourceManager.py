@@ -781,12 +781,19 @@ class SourceManagerWGMS(SourceManager):
             sources = self.stake_sources.get(
                 rgi_region, data_preprocessing.stakes.DEFAULT_STAKE_SOURCES
             )
-            # With a surface type, the table with its spin-up rows
+            # With a surface type, the table with its spin-up rows: one year for
+            # TILikeSfcModel, `cfg.sfc_spinup_years` years for TILikeAlbedoModel
+            mode = config.surface_type_mode(self.cfg)
             df = data_preprocessing.stakes.load_monthly_data(
                 rgi_region,
                 sources,
                 self.cfg,
-                spinup=getattr(self.cfg, "surface_type", False),
+                spinup=mode == "hydro_year",
+                spinup_years=(
+                    self.cfg.sfc_spinup_years
+                    if mode == config.SURFACE_TYPE_ALBEDO
+                    else None
+                ),
             )
             # The measurement IDs restart at 0 in every region
             df["ID"] = df["ID"] + offset

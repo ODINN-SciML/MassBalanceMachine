@@ -12,7 +12,10 @@ months_hydro_year = [
 # from its 1st of October, tagged with a leading underscore ('_oct', ..., '_jul' before
 # 'aug_'). The token '_m' of a row of YEAR is month m of the hydrological year
 # YEAR - 1. They only appear in the stake tables built with the spin-up of the surface
-# type, see the spin-up of `transform_to_monthly`.
+# type, see the spin-up of `transform_to_monthly`. In the tables with the multi-year
+# spin-up (`_sfc5`), every spin-up row has the token '_m' of its month whatever its
+# year: there the token only gives the month, and the calendar columns
+# (`CALENDAR_COLUMNS`) the date.
 SPINUP_TOKEN_PREFIX = "_"
 
 
@@ -114,6 +117,71 @@ def stake_calendar_months(years, months, months_head_pad=None):
         [years - autumn, years - 1, years + ~autumn, years - 1 - autumn],
     )
     return cal_year, number
+
+
+# Calendar columns of the stake tables with the multi-year spin-up of the surface type
+# (`_sfc5` tables, `spinup_years` of `transform_to_monthly`, SFC_SPINUP_DESIGN.md
+# section 7.1): the calendar year and the month number (1-12) of every row. The month
+# tokens cannot date those spin-up rows ('_m' only means the hydrological year YEAR -
+# 1), so in these tables the calendar columns are the reference, see
+# `table_calendar_months`. The older tables (`_sfc`, plain) do not have them.
+CALENDAR_YEAR_COLUMN = "CALENDAR_YEAR"
+CALENDAR_MONTH_COLUMN = "CALENDAR_MONTH"
+CALENDAR_COLUMNS = [CALENDAR_YEAR_COLUMN, CALENDAR_MONTH_COLUMN]
+
+
+def table_calendar_months(df, months_head_pad=None):
+    """Calendar year and month number (1-12) of the rows of a stake table `df`: its
+    calendar columns (`CALENDAR_COLUMNS`) when it has them, else
+    `stake_calendar_months` of its `YEAR` and `MONTHS`. Returns two np.ndarray of
+    int64."""
+    if all(c in df.columns for c in CALENDAR_COLUMNS):
+        return (
+            df[CALENDAR_YEAR_COLUMN].to_numpy(dtype=np.int64),
+            df[CALENDAR_MONTH_COLUMN].to_numpy(dtype=np.int64),
+        )
+    return stake_calendar_months(
+        df["YEAR"].values, df["MONTHS"].values, months_head_pad
+    )
+
+
+def first_month_of_measurement(years, first_tokens):
+    """Calendar year and month number (1-12) of the first month of measurements, from
+    their `YEAR` (hydrological year) and the first token of their `MONTHS` (a month of
+    the hydrological year, or one padded before it, e.g. 'aug_'). The first month of a
+    measurement is never padded after the hydrological year. Returns two np.ndarray
+    of int64."""
+    tokens = pd.Series(np.asarray(first_tokens, dtype=object))
+    assert not tokens.map(
+        is_spinup_token
+    ).any(), "A measurement starts on a spin-up token."
+    names = [m.lower() for m in month_abbr]
+    number = tokens.str.strip("_").map(names.index).to_numpy(dtype=np.int64)
+    padded = tokens.str.endswith("_").to_numpy()
+    years = np.asarray(years, dtype=np.int64)
+    # Padded before the hydrological year: YEAR - 1; in it: 'oct'-'dec' in YEAR - 1
+    cal_year = np.where(padded | (number >= 10), years - 1, years)
+    return cal_year, number
+
+
+def month_order(cal_year, month):
+    """Months on a common monthly axis, calendar year * 12 + month number - 1."""
+    return (
+        np.asarray(cal_year, dtype=np.int64) * 12
+        + np.asarray(month, dtype=np.int64)
+        - 1
+    )
+
+
+def multi_year_spinup_start(cal_year, month, spinup_years):
+    """Start of the spin-up from bare ice of runs whose first month is (`cal_year`,
+    `month`): the 1st of October at or before that month, `spinup_years` years
+    earlier (SFC_SPINUP_DESIGN.md section 7.1). Returns the start as `month_order`,
+    np.ndarray of int64."""
+    cal_year = np.asarray(cal_year, dtype=np.int64)
+    month = np.asarray(month, dtype=np.int64)
+    october = np.where(month >= 10, cal_year, cal_year - 1)
+    return month_order(october - spinup_years, 10)
 
 
 # ---------------- Flexible month mapping ----------------

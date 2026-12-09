@@ -19,7 +19,7 @@ import time
 
 from plots import predVSTruth, predVSTruthGlacierWide, glacierWideScores
 from data_processing.Dataset import Normalizer
-from data_processing.gridded_utils import SPINUP_COLUMN
+from data_processing.gridded_utils import SPINUP_COLUMN, WINDOW_COLUMN
 from models.TorchNeuralNetworkRegressor import (
     aggrPredict,
     aggrMetadata,
@@ -211,7 +211,11 @@ def ti_intermediates_gridded(model, geo_dataloader, glacierName):
     contribution to the monthly mass balance (R_sw). For a model with a surface type,
     cor_abl and R_sw are those of snow, and the snow water equivalent (SWE), the snow
     cover fraction (f_snow) and the effective factor and contribution of the surface
-    (cor_abl_eff, R_sw_eff) are added.
+    (cor_abl_eff, R_sw_eff) are added. For a `TILikeAlbedoModel` (`snow_cover`), SWE is
+    the snow and firn bucket S at the start of the month, f_snow its cover 1 - w_ice,
+    cor_abl_eff cor_abl and R_sw_eff the absorbed shortwave melt Q, and the albedo
+    (`surface_state`) and the window of every row (GEOD_WINDOW, its grid has one run
+    per window and cell) are added.
     """
     module = model.module
     assert hasattr(
@@ -254,6 +258,11 @@ def ti_intermediates_gridded(model, geo_dataloader, glacierName):
             df["f_snow"] = f_snow.cpu().numpy()
             df["cor_abl_eff"] = cor_abl_eff.cpu().numpy()
             df["R_sw_eff"] = R_sw_eff.expand_as(f_snow).cpu().numpy()
+        if hasattr(module, "surface_state"):
+            state = module.surface_state(geoGrid, precomputed_meta["sfc"])
+            df["albedo"] = state["alpha"].cpu().numpy()
+        if WINDOW_COLUMN in metadata.columns:
+            df[WINDOW_COLUMN] = metadata[WINDOW_COLUMN].values
         # Location columns that are model inputs are not part of the metadata, so
         # they are recovered from the normalized features
         for col in ["POINT_LAT", "POINT_LON", "POINT_ELEVATION"]:

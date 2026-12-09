@@ -1151,6 +1151,355 @@ class TILikeSfcModel(TILikeModel):
         return params
 
 
+# Options of the `sfc_type` block of TILikeAlbedoModel and their defaults, see
+# SFC_SPINUP_DESIGN.md (sections 4 and 6)
+ALBEDO_SFC_DEFAULTS = {
+    # Years of spin-up from bare ice before the first month of a unit. Used by the
+    # data path that builds the runs; the model only records it
+    "spinup_years": 5,
+    # Upper bounds a_k (months) of the age classes; older material is ice
+    "age_classes": [1, 12, 24, 36, 48, 60],
+    # d* (m w.e.) of the depth law, Oerlemans & Knap (1998): 3.2 cm of snow at
+    # 300 kg m-3
+    "depth_scale": 0.01,
+}
+ALBEDO_LAW_DEFAULTS = {
+    "fresh_snow": 0.80,  # Hock (2005)
+    "firn": 0.50,  # Hock (2005)
+    "ice": 0.30,  # Hock (2005)
+    "snow_aging_days": 21.9,  # t*, Oerlemans & Knap (1998)
+    "firn_to_ice_months": [12, 60],  # x0, x1, linear firn darkening (convention)
+}
+# Initial value of the melt fraction k of the absorbed shortwave radiation: the cap
+# of 0.2 of the present R_sw over 1 - firn albedo (SFC_SPINUP_DESIGN.md section 11)
+INITIAL_SW_FRACTION = 0.4
+
+
+def albedo_of_age(
+    age_months, fresh_snow, firn, ice, snow_aging_days, firn_to_ice_months
+):
+    """Albedo of a surface layer of age `age_months` (np.ndarray), the law of
+    SFC_SPINUP_DESIGN.md section 4.2: ice + (firn - ice) * phi(x) + (fresh_snow -
+    firn) * exp(-x / t*), phi going linearly from 1 to 0 between x0 and x1 months
+    (`firn_to_ice_months`), t* in days (`snow_aging_days`). Ages in months are turned
+    into days with the model's month length DAYS_PER_MONTH."""
+    x0, x1 = firn_to_ice_months
+    x = np.asarray(age_months, dtype=np.float64)
+    phi = np.clip(1.0 - (x - x0) / (x1 - x0), 0.0, 1.0)
+    days = x * DAYS_PER_MONTH
+    return (
+        ice + (firn - ice) * phi + (fresh_snow - firn) * np.exp(-days / snow_aging_days)
+    )
+
+
+def class_albedos(age_classes, n_nodes=64, **law):
+    """Albedo of every age class and of ice (last value), np.ndarray of len(age_classes)
+    + 1 (SFC_SPINUP_DESIGN.md section 4.3).
+
+    Class k holds the material deposited j months before the current month, a_{k-1}
+    < j <= a_k (a_0 = 0). That material has the age (j - 1) + u + v months during the
+    month, u and v uniform on [0, 1], so u + v has the triangular density on [0, 2].
+    The class albedo is the mean of `albedo_of_age` over u + v and over the j of the
+    class, computed with Gauss-Legendre quadrature on [0, 1] and [1, 2] (`n_nodes`
+    each), exact up to rounding when x0 and x1 are whole months. `law`: the options
+    of `albedo_of_age`.
+    """
+    nodes, weights = np.polynomial.legendre.leggauss(n_nodes)
+    s_low = (nodes + 1) / 2
+    s_high = 1 + s_low
+    s = np.concatenate([s_low, s_high])
+    w = np.concatenate([weights / 2 * s_low, weights / 2 * (2 - s_high)])
+    values, previous = [], 0
+    for a_k in age_classes:
+        j = np.arange(previous + 1, a_k + 1)
+        ages = (j[:, None] - 1) + s[None, :]
+        values.append(float((albedo_of_age(ages, **law) @ w).mean()))
+        previous = a_k
+    values.append(float(law["ice"]))
+    return np.array(values)
+
+
+class TILikeAlbedoModel(TILikeModel):
+    """TILikeModel with a surface type that sets an explicit albedo, in a closed loop
+    over runs of consecutive months started on bare ice (SFC_SPINUP_DESIGN.md,
+    sections 2-6). Selected by `createModel` when the `sfc_type` block has `albedo`.
+
+    The monthly balance is m(t) = A(t) - M(t) - (1 - alpha(t)) E(t), with
+    A = beta1 * cor_acc * P_solid and M = beta2 * cor_abl * PDD as in TILikeModel (no
+    surface factor on cor_abl), and E = k * ssrd * SSRD_TO_MELT * gate the shortwave
+    melt at zero albedo, k = sw_contrib.max * sigmoid(sw_contrib(inputs)) the fraction
+    of the absorbed shortwave radiation that melts (`TILikeModel._shortwave`,
+    `scale_by_ssrd` required). The albedo alpha(t) is the mix of the class albedos
+    (`class_albedos`) with the weights of the depth law, from the depths D_{a_k}(t-1)
+    of the material younger than a_k months at the start of the month, see
+    `_closed_loop`.
+
+    Options of `sfc_type`: spinup_years, age_classes, depth_scale and albedo
+    (fresh_snow, firn, ice, snow_aging_days, firn_to_ice_months; fixed), see
+    ALBEDO_SFC_DEFAULTS and ALBEDO_LAW_DEFAULTS. It has no ice_ratio, sw_ratio,
+    snow_scale or snow_midpoint.
+
+    The forward pass takes `sfc`, the dense [run x month] layout of the rows (see
+    `dataloader.surface_type.run_month_index`), a dict of:
+
+    - "run" (LongTensor, n_rows): run of every row, 0 .. n_runs - 1;
+    - "month" (LongTensor, n_rows): position of the row in its run, 0 for the first
+      month of the run (which starts on bare ice at the start of that month);
+    - "lengths" (LongTensor, n_runs): number of months of every run; the months of
+      a run are 0 .. lengths - 1, each held by exactly one row;
+    - "spinup" (BoolTensor, n_rows, or None): spin-up rows, whose balance feeds the
+      bucket but is set to 0 in the output, so that they count in no aggregation.
+    """
+
+    needs_time_order = True
+
+    def __init__(self, modelParams, normalizing_bounds, *args, **kwargs):
+        super().__init__(modelParams, normalizing_bounds, *args, **kwargs)
+        sfc_params = modelParams["sfc_type"] or {}
+        unknown = set(sfc_params) - set(ALBEDO_SFC_DEFAULTS) - {"albedo"}
+        assert not unknown, f"Unknown sfc_type options: {sorted(unknown)}."
+        law = {**ALBEDO_LAW_DEFAULTS, **(sfc_params.get("albedo") or {})}
+        unknown = set(law) - set(ALBEDO_LAW_DEFAULTS)
+        assert not unknown, f"Unknown sfc_type.albedo options: {sorted(unknown)}."
+
+        self.spinup_years = sfc_params.get(
+            "spinup_years", ALBEDO_SFC_DEFAULTS["spinup_years"]
+        )
+        assert (
+            isinstance(self.spinup_years, int) and self.spinup_years > 0
+        ), f"sfc_type.spinup_years must be a positive integer, got {self.spinup_years}."
+        self.age_classes = list(
+            sfc_params.get("age_classes", ALBEDO_SFC_DEFAULTS["age_classes"])
+        )
+        assert (
+            len(self.age_classes) > 0
+            and all(isinstance(a, int) and a > 0 for a in self.age_classes)
+            and all(b > a for a, b in zip(self.age_classes, self.age_classes[1:]))
+        ), (
+            "sfc_type.age_classes must be increasing positive integers (months), "
+            f"got {self.age_classes}."
+        )
+        self.depth_scale = float(
+            sfc_params.get("depth_scale", ALBEDO_SFC_DEFAULTS["depth_scale"])
+        )
+        assert (
+            self.depth_scale > 0
+        ), f"sfc_type.depth_scale must be positive, got {self.depth_scale}."
+
+        # The albedos are fixed (SFC_SPINUP_DESIGN.md section 6)
+        self.albedo_law = dict(law)
+        self.albedo_law["firn_to_ice_months"] = [
+            float(x) for x in self.albedo_law["firn_to_ice_months"]
+        ]
+        for key in ("fresh_snow", "firn", "ice", "snow_aging_days"):
+            self.albedo_law[key] = float(self.albedo_law[key])
+        a = self.albedo_law
+        assert 0.0 <= a["ice"] <= a["firn"] <= a["fresh_snow"] <= 1.0, (
+            "sfc_type.albedo must satisfy 0 <= ice <= firn <= fresh_snow <= 1, got "
+            f"{a['ice']}, {a['firn']}, {a['fresh_snow']}."
+        )
+        assert (
+            a["snow_aging_days"] > 0
+        ), f"sfc_type.albedo.snow_aging_days must be positive, got {a['snow_aging_days']}."
+        x0, x1 = a["firn_to_ice_months"]
+        assert (
+            0.0 <= x0 < x1
+        ), f"sfc_type.albedo.firn_to_ice_months must satisfy 0 <= x0 < x1, got {[x0, x1]}."
+        # Albedo of every age class, then of ice. Not saved in the checkpoints: always
+        # computed from the params
+        self.register_buffer(
+            "class_albedo",
+            torch.tensor(
+                class_albedos(self.age_classes, **self.albedo_law), dtype=torch.float64
+            ),
+            persistent=False,
+        )
+
+        # The shortwave term k * (1 - alpha) * ssrd * SSRD_TO_MELT * gate
+        assert (
+            self.R_sw_contrib is not None
+            and self.cor_T is None
+            and self.cor_dir is None
+        ), "A TILikeAlbedoModel needs sw_contrib, and grad_T / bias_T (no cor_T or cor_dir)."
+        assert self.sw_scale_by_ssrd, (
+            "A TILikeAlbedoModel needs sw_contrib.scale_by_ssrd: true, its shortwave "
+            "term is defined on ssrd."
+        )
+        assert INITIAL_SW_FRACTION < self.R_sw_max <= 1.0, (
+            "sw_contrib.max is k_max, the fraction of the absorbed shortwave radiation "
+            f"that melts: it must lie in ({INITIAL_SW_FRACTION}, 1], got {self.R_sw_max}."
+        )
+        with torch.no_grad():
+            self.R_sw_contrib[-1].bias.fill_(
+                float(
+                    np.log(INITIAL_SW_FRACTION / (self.R_sw_max - INITIAL_SW_FRACTION))
+                )
+            )
+
+    def forward(self, inputs, sfc):
+        """Monthly mass balance (m w.e.) of the normalized inputs, one row per point
+        and month, shape (n, 1). `sfc` is the dense [run x month] layout of the rows,
+        see the class docstring."""
+        P_solid, PDD, cor_acc, cor_abl, E = self._terms(inputs)
+        MB, _ = self._closed_loop(
+            self.beta1 * cor_acc * P_solid, self.beta2 * cor_abl * PDD, E, sfc
+        )
+        return MB.view(-1, 1)
+
+    def _weights(self, D):
+        """Weights of the age classes and of ice (last column), shape (n, K + 1), of
+        the depths D (n, K) of the material younger than a_k months (section 4.4)."""
+        F_k = 1.0 - torch.exp(-D / self.depth_scale)
+        zeros = torch.zeros_like(F_k[:, :1])
+        ones = torch.ones_like(F_k[:, :1])
+        return torch.diff(torch.cat([zeros, F_k, ones], dim=1), dim=1)
+
+    def _check_sfc(self, sfc, n_rows):
+        if sfc is None or "run" not in sfc:
+            raise ValueError(
+                "This model (TILikeAlbedoModel) needs the dense [run x month] layout of "
+                "its inputs, `sfc` with run, month, lengths and spinup (see "
+                "`dataloader.surface_type.run_month_index`)"
+                + (
+                    ""
+                    if sfc is None
+                    else ", not the hydrological-year sequences of TILikeSfcModel"
+                )
+                + "."
+            )
+        assert sfc["run"].shape[0] == n_rows and sfc["month"].shape[0] == n_rows, (
+            f"The run layout covers {sfc['run'].shape[0]} rows but the inputs have "
+            f"{n_rows}."
+        )
+
+    def _closed_loop(self, acc, melt, E, sfc, diagnostics=False):
+        """Monthly balance of every row, m = acc - melt - (1 - alpha) E, with the
+        albedo alpha of the month built from the state at its start (section 5.5).
+
+        The rows are scattered into a dense [run x month] tensor (runs shorter than
+        the longest are padded at the end; the padding follows the run, so it acts
+        on nothing). The loop runs over the months: at month t it takes the depths
+        D_{a_k}(t-1) = C(t-1) - min_{t-1-a_k <= u <= t-1} C(u) of the cumulative
+        balance C (double precision, 0 before the start of the run: bare ice), the
+        weights `_weights`, alpha, m(t), then C(t) = C(t-1) + m(t).
+
+        Returns the balance per row (spin-up rows set to 0) and, with `diagnostics`,
+        a dict of per-row tensors (no gradient): S the bucket at the start of the month
+        (m w.e.), D (n, K), weights (n, K + 1, ice last), alpha and Q = (1 - alpha) E
+        (m w.e. per month, the spin-up rows included).
+        """
+        self._check_sfc(sfc, acc.shape[0])
+        device = acc.device
+        lengths = sfc["lengths"]
+        n_runs = int(lengths.shape[0])
+        n_months = int(lengths.max()) if n_runs > 0 else 0
+        flat = (sfc["run"].to(device) * n_months + sfc["month"].to(device)).long()
+        E = torch.as_tensor(E, device=device, dtype=acc.dtype).expand_as(acc)
+
+        def dense(values):
+            return (
+                values.new_zeros(n_runs * n_months)
+                .index_put((flat,), values)
+                .view(n_runs, n_months)
+            )
+
+        A_d, M_d, E_d = dense(acc), dense(melt), dense(E)
+        albedo = self.class_albedo.to(device=device, dtype=torch.float64)
+        a = self.age_classes
+        a_K = a[-1]
+        # Bounds, in the history C(t-1-a_K) .. C(t-1), of the segments whose minima
+        # nest into the windows of the classes: class k adds the indices
+        # [a_K - a_k, a_K - a_{k-1}) to the window of class k - 1, class 1 is
+        # [a_K - a_1, a_K]
+        segments = [(a_K - a[0], a_K + 1)] + [
+            (a_K - a[k], a_K - a[k - 1]) for k in range(1, len(a))
+        ]
+        C_hist = torch.zeros((n_runs, a_K + 1), device=device, dtype=torch.float64)
+        C_min = torch.zeros(n_runs, device=device, dtype=torch.float64)
+        months, diags = [], []
+        for t in range(n_months):
+            C_last = C_hist[:, -1]
+            minima, running = [], None
+            for lo, hi in segments:
+                seg_min = C_hist[:, lo:hi].min(dim=1).values
+                running = (
+                    seg_min if running is None else torch.minimum(running, seg_min)
+                )
+                minima.append(running)
+            D = C_last[:, None] - torch.stack(minima, dim=1)
+            w = self._weights(D)
+            alpha = w @ albedo
+            Q = (1.0 - alpha).to(acc.dtype) * E_d[:, t]
+            m = A_d[:, t] - M_d[:, t] - Q
+            months.append(m)
+            if diagnostics:
+                with torch.no_grad():
+                    diags.append((C_last - C_min, D, w, alpha, Q))
+            C_new = C_last + m.double()
+            C_hist = torch.cat([C_hist[:, 1:], C_new[:, None]], dim=1)
+            if diagnostics:
+                C_min = torch.minimum(C_min, C_new.detach())
+        if n_months > 0:
+            m_dense = torch.stack(months, dim=1).reshape(-1)
+        else:
+            m_dense = acc.new_zeros(0)
+        MB = m_dense[flat]
+        if sfc.get("spinup") is not None:
+            # The spin-up rows only build the state of the surface
+            MB = MB.masked_fill(sfc["spinup"].to(device), 0.0)
+        if not diagnostics:
+            return MB, None
+
+        def rows(index):
+            values = torch.stack([d[index] for d in diags], dim=1)
+            return values.reshape(n_runs * n_months, *values.shape[2:])[flat]
+
+        out = {
+            "S": rows(0).to(acc.dtype),
+            "D": rows(1).to(acc.dtype),
+            "weights": rows(2).to(acc.dtype),
+            "alpha": rows(3).to(acc.dtype),
+            "Q": rows(4).detach(),
+        }
+        return MB, out
+
+    def surface_state(self, inputs, sfc):
+        """Per-row state of the surface of the normalized inputs, at the start of
+        each month: dict of S (bucket, m w.e.), D (n, K), weights (n, K + 1, ice
+        last), alpha, f_snow (1 - weight of ice), cor_abl, E (shortwave melt at zero
+        albedo), Q = (1 - alpha) E and MB (m w.e. per month, spin-up rows set to
+        0), see `_closed_loop`."""
+        with torch.no_grad():
+            P_solid, PDD, cor_acc, cor_abl, E = self._terms(inputs)
+            acc = self.beta1 * cor_acc * P_solid
+            MB, out = self._closed_loop(
+                acc, self.beta2 * cor_abl * PDD, E, sfc, diagnostics=True
+            )
+        out["f_snow"] = 1.0 - out["weights"][:, -1]
+        out["cor_abl"] = cor_abl
+        out["E"] = torch.as_tensor(E, device=acc.device).expand_as(acc)
+        out["MB"] = MB
+        return out
+
+    def snow_cover(self, inputs, sfc):
+        """The outputs of `TILikeSfcModel.snow_cover` for this model: the bucket S at
+        the start of the month (m w.e.), the snow and firn cover 1 - w_ice, cor_abl
+        (no surface factor) and the absorbed shortwave term Q = (1 - alpha) E (m w.e.
+        per month). `surface_state` gives the full state."""
+        out = self.surface_state(inputs, sfc)
+        return out["S"], out["f_snow"], out["cor_abl"], out["Q"]
+
+    def scalar_parameters(self):
+        """The scalars of `TILikeModel.scalar_parameters`, d* and the albedos of the
+        age classes and of ice."""
+        params = super().scalar_parameters()
+        params["depth_scale"] = self.depth_scale
+        for k, value in enumerate(self.class_albedo.tolist()[:-1]):
+            params[f"albedo_class_{k + 1}"] = value
+        params["albedo_ice"] = self.class_albedo[-1].item()
+        return params
+
+
 def needs_time_order(model) -> bool:
     """Whether the forward pass of `model` (a module or its
     CustomTorchNeuralNetRegressor) takes the time order of the rows, see
@@ -1188,6 +1537,8 @@ def createModel(cfg, modelParams, nInp=None):
         return SequentialDownscaledModel(modelParams, cfg.bnds)
     elif modelParams["type"] == "TIlike":
         if "sfc_type" in modelParams:
+            if "albedo" in (modelParams["sfc_type"] or {}):
+                return TILikeAlbedoModel(modelParams, cfg.bnds)
             return TILikeSfcModel(modelParams, cfg.bnds)
         return TILikeModel(modelParams, cfg.bnds)
     else:

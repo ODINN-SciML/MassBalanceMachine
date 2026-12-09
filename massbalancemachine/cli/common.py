@@ -8,6 +8,9 @@ import pandas as pd
 
 import massbalancemachine as mbm
 from data_processing.gridded_utils import SPINUP_COLUMN
+from data_processing.utils.hydro_year import CALENDAR_COLUMNS
+from config import SURFACE_TYPE_ALBEDO
+from models.TorchNeuralNetworkRegressor import ALBEDO_SFC_DEFAULTS
 
 # Keys of a region block holding glacier lists, merged by union over the regions
 REGION_LIST_KEYS = [
@@ -380,14 +383,36 @@ def setSurfaceType(cfg, params):
     same way, and the dataloaders give the time order of the rows to the model
     (`precomputed_meta["sfc"]`), see `dataloader.surface_type`. Like the climate
     source, it must be applied wherever a config is built from the params of a model,
-    before any stake table or dataloader is built from it."""
+    before any stake table or dataloader is built from it.
+
+    With `albedo` in `sfc_type`, the model is a `TILikeAlbedoModel`
+    (`models.TorchNeuralNetworkRegressor.createModel`): `cfg.surface_type` is then
+    `config.SURFACE_TYPE_ALBEDO` and `cfg.sfc_spinup_years` its
+    `sfc_type.spinup_years` (default 5). The stake tables are the ones with the
+    multi-year spin-up of every measurement (`_sfc5` for 5 years), whose calendar
+    columns (`utils.hydro_year.CALENDAR_COLUMNS`) are also added to the fields that
+    are not features, and the dataloaders give the runs of the rows to the model
+    (`dataloader.surface_type.stake_runs`). Its geodetic grids have one run per
+    window and grid cell, with the same spin-up (`_sfc5` grid caches, see
+    `data_processing.gridded_utils.WINDOW_COLUMN` and
+    `dataloader.surface_type.grid_runs`)."""
     surface_type = "sfc_type" in params["model"]
     assert (
         not surface_type or params["model"]["type"] == "TIlike"
     ), f"Only the TIlike model has a surface type, not {params['model']['type']}."
-    cfg.surface_type = surface_type
-    if surface_type and SPINUP_COLUMN not in cfg.notMetaDataNotFeatures:
-        cfg.notMetaDataNotFeatures = list(cfg.notMetaDataNotFeatures) + [SPINUP_COLUMN]
+    sfc_params = params["model"].get("sfc_type") or {}
+    if surface_type and "albedo" in sfc_params:
+        cfg.surface_type = SURFACE_TYPE_ALBEDO
+        cfg.sfc_spinup_years = int(
+            sfc_params.get("spinup_years", ALBEDO_SFC_DEFAULTS["spinup_years"])
+        )
+        extra = [SPINUP_COLUMN] + CALENDAR_COLUMNS
+    else:
+        cfg.surface_type = surface_type
+        extra = [SPINUP_COLUMN] if surface_type else []
+    missing = [c for c in extra if c not in cfg.notMetaDataNotFeatures]
+    if missing:
+        cfg.notMetaDataNotFeatures = list(cfg.notMetaDataNotFeatures) + missing
 
 
 def setFeatures(cfg, data_train, featuresInpModel):
